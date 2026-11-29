@@ -8,8 +8,12 @@
 //        - 色の境目（Sobel）: 線が描かれていない色の切り替わり（髪と背景の境目など）
 //   3. しきい値で白黒にする（「細かさ」）
 //   4. 小さな黒い点を消す
-//   5. （中心線モード）線を 1px の中心線まで細くする
-//   6. 線を太らせる（「線の太さ」）
+//   5. （中心線モード・初期値）「なぞり直し」: 線を 1px の中心線にし、始点・終点・分かれ道で区切った
+//      ストロークに分けて、途切れをつなぎ、なめらかにしてから同じ太さのペンで引き直す。
+//      瞳のような丸い塊や、目・口などの小さな部品は元の形のまま塗り足す（src/strokes.ts）
+//   6. （中心線モードでないとき）見つけた線をそのまま太らせる（「線の太さ」）
+
+import { closeGaps, drawStrokes, dropShortGroups, removeStaircase, smoothStroke, traceSkeleton } from './strokes';
 
 export interface LineArtParams {
   /** 線の太さ 1〜10 */
@@ -39,6 +43,17 @@ export interface EdgeMaps {
 const LINE_HALF_WIDTH_SOURCE = 4;
 /** 強い線につながっていれば残す、弱い線のしきい値の割合 */
 const WEAK_RATIO = 0.45;
+
+/** なぞり直し: これより短い線のまとまりは捨てる（長辺 1600px 換算、細かさ 1 → 10） */
+const STROKE_MIN_LEN = [16, 6];
+/** なぞり直し: 途切れた線の端をこの距離（長辺 1600px 換算）まで先の線につなぐ */
+const GAP_CLOSE = 14;
+/** なぞり直し: 線の半径に足す分（長辺 1600px 換算） */
+const STROKE_EXTRA_RADIUS = 1.8;
+/** なぞり直し: 「塗り」にする塊の太さ（線とみなす太さの何倍より太いか） */
+const FILL_CORE_RATIO = 1.4;
+/** なぞり直し: 縦横ともこれより小さい塊（長辺 1600px 換算）は元の形のまま塗る */
+const SMALL_PART = 40;
 
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
@@ -347,49 +362,6 @@ export function thin(mask: Uint8Array, w: number, h: number): void {
   }
 }
 
-/**
- * 太い線（半分の太さが lineRadius の約 4 割を超える部分）だけを、1px の中心線に置き換える。
- */
-export function replaceThickStrokesWithCenterLine(mask: Uint8Array, w: number, h: number, lineRadius: number): void {
-  const n = w * h;
-  const halfWidth = Math.max(4, lineRadius * 0.4 + 1);
-
-  // 中心線は、すき間を埋めて縁をならした写しから作る（小さな輪っかやヒゲを防ぐ）
-  const skel = mask.slice();
-  const holes = new Uint8Array(n);
-  for (let i = 0; i < n; i++) holes[i] = skel[i] ? 0 : 1;
-  const before = holes.slice();
-  removeSmallComponents(holes, w, h, Math.round(Math.max(20, (lineRadius * 1.2) ** 2)));
-  for (let i = 0; i < n; i++) if (before[i] && !holes[i]) skel[i] = 1;
-  smoothMask(skel, w, h, Math.max(1, lineRadius * 0.3));
-  thin(skel, w, h);
-  const spur = Math.round(clamp(lineRadius * 3, 8, 45));
-  pruneSpurs(skel, w, h, spur);
-  pruneSpurs(skel, w, h, spur);
-
-  // 太い部分を探す: 白い画素からの距離が halfWidth を超える黒画素が「太い線の芯」
-  const white = new Uint8Array(n);
-  for (let i = 0; i < n; i++) white[i] = mask[i] ? 0 : 1;
-  const inside = distanceTransform(white, w, h);
-  const core = new Uint8Array(n);
-  for (let i = 0; i < n; i++) if (inside[i] > halfWidth) core[i] = 1;
-  // 芯のうち「細長いもの」だけを線とみなす。目や塗りつぶした小物のような丸っこい塊は黒いまま残す
-  keepElongatedComponents(core, w, h, halfWidth * 6);
-  let any = false;
-  for (let i = 0; i < n; i++) if (core[i]) { any = true; break; }
-  if (!any) return;
-  // 芯の近く（太い線の範囲）だけ中心線に置き換える
-  const distToCore = distanceTransform(core, w, h);
-  const reach = halfWidth * 2 + 1.5;
-  for (let i = 0; i < n; i++) {
-    if (distToCore[i] > reach) continue;
-    if (mask[i]) mask[i] = skel[i];
-    else if (skel[i]) mask[i] = 1;
-  }
-  // 置き換えで残った小さな切れ端（点）を消す
-  removeSmallComponents(mask, w, h, Math.round(halfWidth * 3));
-}
-
 /** 8 近傍の塊のうち、縦か横の広がりが minExtent px 未満のものを消す */
 export function keepElongatedComponents(mask: Uint8Array, w: number, h: number, minExtent: number): void {
   const visited = new Uint8Array(w * h);
@@ -542,23 +514,100 @@ export function renderLineArt(maps: EdgeMaps, params: LineArtParams): Uint8Clamp
   const sizeScale = Math.max(w, h) / 1600;
   removeSmallComponents(mask, w, h, Math.max(2, Math.round(th.minArea * sizeScale ** 2)));
 
-  // 5. 中心線モード: 太い線だけを中心線に置き換える。
-  //    目や口などの細い線はそのまま残し、太い輪郭線（白抜きの原因）だけ真ん中の 1 本にする
-  if (centerLine) replaceThickStrokesWithCenterLine(mask, w, h, lineRadius);
+  // 5. 中心線モード: 見つけた線を 1 本 1 本のストロークとしてなぞり直す（ペンで描き直す）
+  if (centerLine) return strokeRender(mask, w, h, lineRadius, params);
 
   // 6. 線を太らせる。距離変換を使うと丸いペンでなぞったような太り方になる
-  const radius = centerLine ? centerRadiusFor(params.thickness, w, h) : radiusFor(params.thickness, w, h);
+  const radius = radiusFor(params.thickness, w, h);
   const dist = distanceTransform(mask, w, h);
   const out = new Uint8ClampedArray(n * 4);
   for (let i = 0; i < n; i++) {
     // 縁を 1px ぶんなめらかにする
     const ink = clamp(radius + 1 - dist[i], 0, 1);
-    const v = Math.round(255 * (1 - ink));
-    out[i * 4] = v;
-    out[i * 4 + 1] = v;
-    out[i * 4 + 2] = v;
-    out[i * 4 + 3] = 255;
+    writeGray(out, i, ink);
   }
+  return out;
+}
+
+function writeGray(out: Uint8ClampedArray, i: number, ink: number) {
+  const v = Math.round(255 * (1 - ink));
+  out[i * 4] = v;
+  out[i * 4 + 1] = v;
+  out[i * 4 + 2] = v;
+  out[i * 4 + 3] = 255;
+}
+
+/**
+ * 「なぞり直し」方式。
+ *   a. 瞳のような丸い黒い塊は「塗り」として取り出す（線にすると輪っかになってしまうため）
+ *   b. 線の中心線を取り出し、始点・終点・分かれ道で区切ったストロークに分ける
+ *   c. 短いゴミを捨て、途切れた端を近くの線につなぐ
+ *   d. なめらかにして、同じ太さの丸ペンで引き直す（つながっていない端は少し細く）
+ */
+function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number, params: LineArtParams): Uint8ClampedArray {
+  const n = w * h;
+  const sizeScale = Math.max(w, h) / 1600;
+  const t = clamp((params.detail - 1) / 9, 0, 1);
+  // 中心線を引き直すので、元の線の太さぶん（約 1.8px）を足して今までと同じくらいの見た目の太さにする
+  const radius = centerRadiusFor(params.thickness, w, h) + STROKE_EXTRA_RADIUS * sizeScale;
+  const halfWidth = Math.max(4, lineRadius * 0.4 + 1, radius + 1);
+
+  // a. 塗り: 太さが halfWidth を超える芯のうち、丸っこいもの
+  const white = new Uint8Array(n);
+  for (let i = 0; i < n; i++) white[i] = mask[i] ? 0 : 1;
+  const inside = distanceTransform(white, w, h);
+  // 細長いかどうかは「線とみなす太さ」で切った芯で判断し、塗りにするのはそのうち特に太いところだけ
+  const base = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (inside[i] > halfWidth) base[i] = 1;
+  const elongated = base.slice();
+  keepElongatedComponents(elongated, w, h, halfWidth * 6);
+  const fillT = halfWidth * FILL_CORE_RATIO;
+  const core = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (base[i] && !elongated[i] && inside[i] > fillT) core[i] = 1;
+  const fill = new Float32Array(n);
+  let anyFill = false;
+  for (let i = 0; i < n; i++) if (core[i]) { anyFill = true; break; }
+  // 小さな部品（目・眉・口など、ほかの線から離れた小さな塊）は、なぞらずに元の形のまま「塗り足す」。
+  // 細線化すると形が崩れたり、短すぎて消えたりするため
+  const big = mask.slice();
+  keepElongatedComponents(big, w, h, SMALL_PART * sizeScale);
+  for (let i = 0; i < n; i++) if (mask[i] && !big[i]) { core[i] = 1; anyFill = true; }
+  if (anyFill) {
+    // 芯を元の太さまで戻す（芯は縁から fillT 以上内側なので、その分広げる）
+    const distToCore = distanceTransform(core, w, h);
+    const reach = fillT + 1.5;
+    for (let i = 0; i < n; i++) if (mask[i] && distToCore[i] <= reach) fill[i] = 1;
+    const soft = gaussianBlur(fill, w, h, Math.max(0.8, radius * 0.4));
+    for (let i = 0; i < n; i++) fill[i] = clamp((soft[i] - 0.5) * 2.5 + 0.5, 0, 1);
+  }
+
+  // b. 中心線（すき間を埋めて縁をならした写しから作る。小さな輪っかやヒゲを防ぐ）
+  const skel = mask.slice();
+  const holes = new Uint8Array(n);
+  for (let i = 0; i < n; i++) holes[i] = skel[i] ? 0 : 1;
+  const before = holes.slice();
+  removeSmallComponents(holes, w, h, Math.round(Math.max(20, (lineRadius * 1.2) ** 2)));
+  for (let i = 0; i < n; i++) if (before[i] && !holes[i]) skel[i] = 1;
+  smoothMask(skel, w, h, Math.max(1, lineRadius * 0.3));
+  thin(skel, w, h);
+  const spur = Math.round(clamp(lineRadius * 3, 8, 45));
+  pruneSpurs(skel, w, h, spur);
+  pruneSpurs(skel, w, h, spur);
+  removeStaircase(skel, w, h);
+  let strokes = traceSkeleton(skel, w, h);
+
+  // c. 短いゴミを捨て、途切れをつなぐ
+  strokes = dropShortGroups(strokes, lerp(STROKE_MIN_LEN[0], STROKE_MIN_LEN[1], t) * sizeScale);
+  strokes = closeGaps(strokes, w, h, (GAP_CLOSE * sizeScale) + radius);
+
+  // d. なめらかにして引き直す
+  const smoothR = Math.max(1, Math.round(2 * Math.sqrt(sizeScale) + radius * 0.3));
+  strokes = strokes.map((s) => ({ ...s, pts: smoothStroke(s.pts, smoothR, 2) }));
+  const cov = new Float32Array(n);
+  drawStrokes(cov, w, h, strokes, radius, radius * 5);
+
+  const out = new Uint8ClampedArray(n * 4);
+  for (let i = 0; i < n; i++) writeGray(out, i, Math.max(cov[i], fill[i]));
   return out;
 }
 
