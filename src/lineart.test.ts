@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { closeGaps, removeStaircase, traceSkeleton, type Stroke } from './strokes';
 import { computeEdgeMaps, distanceTransform, removeSmallComponents, renderLineArt, thin } from './lineart';
 
 function makeImage(w: number, h: number, paint: (x: number, y: number) => [number, number, number]) {
@@ -77,8 +78,9 @@ describe('lineart', () => {
   });
 
   it('太さを上げると黒い画素が増える', () => {
-    const w = 200, h = 200;
-    const img = makeImage(w, h, (x) => (x === 100 ? [0, 0, 0] : [255, 255, 255]));
+    // アプリでは長辺 1600px 前後で処理するので、それに近い大きさで確かめる
+    const w = 800, h = 800;
+    const img = makeImage(w, h, (x) => (x === 400 ? [0, 0, 0] : [255, 255, 255]));
     const maps = computeEdgeMaps(img, w, h);
     const count = (o: Uint8ClampedArray) => { let c = 0; for (let i = 0; i < o.length; i += 4) if (o[i] < 128) c++; return c; };
     expect(count(renderLineArt(maps, { thickness: 8, detail: 5 }))).toBeGreaterThan(count(renderLineArt(maps, { thickness: 1, detail: 5 })));
@@ -101,5 +103,46 @@ describe('lineart', () => {
     expect(d[12]).toBe(0);
     expect(d[13]).toBeCloseTo(1);
     expect(d[18]).toBeCloseTo(Math.SQRT2);
+  });
+
+  it('中心線を始点・終点・分かれ道で区切ったストロークに分ける（T 字は 3 本）', () => {
+    const w = 40, h = 40;
+    const m = new Uint8Array(w * h);
+    for (let x = 5; x < 35; x++) m[10 * w + x] = 1; // 横棒
+    for (let y = 11; y < 30; y++) m[y * w + 20] = 1; // 縦棒
+    removeStaircase(m, w, h);
+    const strokes = traceSkeleton(m, w, h);
+    expect(strokes).toHaveLength(3);
+    // 3 本とも片方の端はどこにもつながっていない
+    expect(strokes.every((s) => s.freeStart || s.freeEnd)).toBe(true);
+  });
+
+  it('分かれ道のない輪っかも 1 本のストロークになる', () => {
+    const w = 40, h = 40;
+    const m = new Uint8Array(w * h);
+    for (let k = 10; k <= 30; k++) {
+      m[10 * w + k] = m[30 * w + k] = m[k * w + 10] = m[k * w + 30] = 1;
+    }
+    removeStaircase(m, w, h);
+    const strokes = traceSkeleton(m, w, h);
+    expect(strokes).toHaveLength(1);
+    expect(strokes[0].freeStart || strokes[0].freeEnd).toBe(false);
+  });
+
+  it('途切れた線の端を、向きの先にある線へつなぐ', () => {
+    const w = 60, h = 60;
+    const line = (x0: number, x1: number, y: number, free: boolean): Stroke => {
+      const pts: [number, number][] = [];
+      for (let x = x0; x <= x1; x++) pts.push([x, y]);
+      return { pts, freeStart: free, freeEnd: free };
+    };
+    // 横線の右端の 8px 先に縦線がある
+    const a = line(5, 30, 30, true);
+    const b: Stroke = { pts: Array.from({ length: 40 }, (_, k) => [38, 10 + k] as [number, number]), freeStart: false, freeEnd: false };
+    const out = closeGaps([a, b], w, h, 12);
+    expect(out).toHaveLength(3);
+    expect(out[2].pts[1][0]).toBe(38);
+    // 遠すぎる線にはつながない
+    expect(closeGaps([line(5, 30, 30, true), b], w, h, 5)).toHaveLength(2);
   });
 });

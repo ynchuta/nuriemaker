@@ -1,0 +1,318 @@
+// 「線をなぞって描き直す」処理。
+//
+// 見つけた線（白黒の画素）をそのまま太らせるのではなく、
+//   1. 1px の中心線を「始点・終点・分かれ道」でつながった 1 本 1 本のストローク（点の列）に分ける
+//   2. 短いゴミのストロークを捨て、途切れた線の端を近くの線へつなぐ（塗り分けやすくする）
+//   3. 各ストロークをなめらかにし、丸いペンで同じ太さで引き直す（線の端は少し細くして手描き風に）
+// ことで、ガタガタ・太さのムラ・途切れのない、ペンで描いたような線にする。
+// 瞳のような丸い黒い塊は線にせず「塗り」として残す（別処理、lineart.ts 側）。
+
+export type Pt = [number, number];
+
+export interface Stroke {
+  pts: Pt[];
+  /** 始点・終点が線の端（どこにもつながっていない）か */
+  freeStart: boolean;
+  freeEnd: boolean;
+}
+
+const OFFS8 = (w: number) => [-w - 1, -w, -w + 1, 1, w + 1, w, w - 1, -1];
+
+/**
+ * 細線化した線の「階段の角」（上下左右の 2 方向に隣がいて、消してもつながりが変わらない画素）を取り除き、
+ * どの線の途中の画素も隣が 2 つだけになるようにする。外周 1px は白である前提。
+ */
+export function removeStaircase(mask: Uint8Array, w: number, h: number): void {
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      if (!mask[i]) continue;
+      const n = mask[i - w], e = mask[i + 1], s = mask[i + w], wv = mask[i - 1];
+      if (!((n && e) || (e && s) || (s && wv) || (wv && n))) continue;
+      // 8 連結の連結数（横井の式）が 1 なら、消してもつながりは保たれる
+      // x[0..7] = 右, 右上, 上, 左上, 左, 左下, 下, 右下
+      const x8 = [mask[i + 1], mask[i - w + 1], mask[i - w], mask[i - w - 1], mask[i - 1], mask[i + w - 1], mask[i + w], mask[i + w + 1]];
+      let conn = 0;
+      let b = 0;
+      for (let k = 0; k < 8; k++) b += x8[k];
+      for (const k of [0, 2, 4, 6]) {
+        const a0 = 1 - x8[k], a1 = 1 - x8[(k + 1) % 8], a2 = 1 - x8[(k + 2) % 8];
+        conn += a0 - a0 * a1 * a2;
+      }
+      if (conn === 1 && b >= 2) mask[i] = 0;
+    }
+  }
+}
+
+/** 1px の中心線をストロークの集まりに分ける */
+export function traceSkeleton(mask: Uint8Array, w: number, h: number): Stroke[] {
+  const n = w * h;
+  const offs = OFFS8(w);
+  const deg = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (!mask[i]) continue;
+    const x = i % w;
+    if (x === 0 || x === w - 1 || i < w || i >= n - w) continue;
+    let c = 0;
+    for (const o of offs) if (mask[i + o]) c++;
+    deg[i] = c;
+  }
+  const isNode = (i: number) => mask[i] === 1 && deg[i] !== 2;
+  const visited = new Uint8Array(n);
+  const strokes: Stroke[] = [];
+  const toPt = (i: number): Pt => [i % w, Math.floor(i / w)];
+
+  const walk = (start: number, first: number): Stroke | null => {
+    const path = [start, first];
+    let prev = start;
+    let cur = first;
+    visited[first] = 1;
+    while (!isNode(cur)) {
+      let next = -1;
+      for (const o of offs) {
+        const j = cur + o;
+        if (j === prev || !mask[j]) continue;
+        if (isNode(j)) { next = j; break; }
+        if (!visited[j]) next = j;
+      }
+      if (next < 0) break;
+      if (!isNode(next)) {
+        visited[next] = 1;
+      }
+      path.push(next);
+      prev = cur;
+      cur = next;
+    }
+    const last = path[path.length - 1];
+    return {
+      pts: path.map(toPt),
+      freeStart: deg[start] <= 1,
+      freeEnd: isNode(last) ? deg[last] <= 1 : false,
+    };
+  };
+
+  // 分かれ道・端から出発してたどる
+  for (let i = 0; i < n; i++) {
+    if (!isNode(i)) continue;
+    if (deg[i] === 0) {
+      continue; // 孤立した 1 画素は捨てる
+    }
+    for (const o of offs) {
+      const j = i + o;
+      if (!mask[j]) continue;
+      if (isNode(j)) {
+        if (j > i) strokes.push({ pts: [toPt(i), toPt(j)], freeStart: deg[i] <= 1, freeEnd: deg[j] <= 1 });
+        continue;
+      }
+      if (visited[j]) continue;
+      const s = walk(i, j);
+      if (s) strokes.push(s);
+    }
+  }
+  // 分かれ道のない輪っか
+  for (let i = 0; i < n; i++) {
+    if (!mask[i] || visited[i] || isNode(i)) continue;
+    visited[i] = 1;
+    let first = -1;
+    for (const o of offs) if (mask[i + o] && !isNode(i + o)) { first = i + o; break; }
+    if (first < 0) continue;
+    const s = walk(i, first);
+    if (s) {
+      s.pts.push(s.pts[0]);
+      s.freeStart = s.freeEnd = false;
+      strokes.push(s);
+    }
+  }
+  return strokes;
+}
+
+const strokeLength = (pts: Pt[]) => {
+  let l = 0;
+  for (let k = 1; k < pts.length; k++) l += Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]);
+  return l;
+};
+
+/**
+ * ストロークどうしのつながり（端点の位置が同じかどうか）でまとまりを作り、
+ * 合計の長さが minLen 未満のまとまりを捨てる（細かいかすれ・模様のゴミ）。
+ */
+export function dropShortGroups(strokes: Stroke[], minLen: number): Stroke[] {
+  const parent = strokes.map((_, k) => k);
+  const find = (k: number): number => (parent[k] === k ? k : (parent[k] = find(parent[k])));
+  const owner = new Map<string, number>();
+  strokes.forEach((s, k) => {
+    for (const p of [s.pts[0], s.pts[s.pts.length - 1]]) {
+      const key = p[0] + ',' + p[1];
+      const o = owner.get(key);
+      if (o === undefined) owner.set(key, k);
+      else parent[find(o)] = find(k);
+    }
+  });
+  // 隣り合う分かれ道画素どうしもつなぐ
+  for (const [key, k] of owner) {
+    const [x, y] = key.split(',').map(Number);
+    for (let dy = -1; dy <= 1; dy++)
+      for (let dx = -1; dx <= 1; dx++) {
+        const o = owner.get(x + dx + ',' + (y + dy));
+        if (o !== undefined) parent[find(o)] = find(k);
+      }
+  }
+  const total = new Map<number, number>();
+  strokes.forEach((s, k) => {
+    const r = find(k);
+    total.set(r, (total.get(r) ?? 0) + strokeLength(s.pts));
+  });
+  return strokes.filter((_, k) => total.get(find(k))! >= minLen);
+}
+
+/**
+ * 途切れた線の端（つながっていない端点）から、線の向きの先 maxGap px 以内にある別の線へ橋をかける。
+ * 塗り絵ではすき間があると塗り分けにくいので、近くの線へつないで領域を閉じる。
+ */
+export function closeGaps(strokes: Stroke[], w: number, h: number, maxGap: number): Stroke[] {
+  if (maxGap <= 0) return strokes;
+  // どの画素がどのストロークの何番目か
+  const owner = new Int32Array(w * h).fill(-1);
+  const index = new Int32Array(w * h);
+  strokes.forEach((s, k) =>
+    s.pts.forEach((p, idx) => {
+      const i = p[1] * w + p[0];
+      owner[i] = k;
+      index[i] = idx;
+    }),
+  );
+  const bridges: Stroke[] = [];
+  const g = Math.ceil(maxGap);
+  const cosMax = Math.cos((40 * Math.PI) / 180);
+  const usedTarget = new Set<number>();
+  strokes.forEach((s, k) => {
+    for (const atStart of [true, false]) {
+      if (atStart ? !s.freeStart : !s.freeEnd) continue;
+      const pts = s.pts;
+      if (pts.length < 4) continue;
+      const end = atStart ? pts[0] : pts[pts.length - 1];
+      const back = atStart ? pts[Math.min(pts.length - 1, 8)] : pts[Math.max(0, pts.length - 9)];
+      let dx = end[0] - back[0];
+      let dy = end[1] - back[1];
+      const dl = Math.hypot(dx, dy);
+      if (dl < 1) continue;
+      dx /= dl;
+      dy /= dl;
+      const myIdx = atStart ? 0 : pts.length - 1;
+      let best = -1;
+      let bestScore = Infinity;
+      for (let yy = Math.max(0, end[1] - g); yy <= Math.min(h - 1, end[1] + g); yy++) {
+        for (let xx = Math.max(0, end[0] - g); xx <= Math.min(w - 1, end[0] + g); xx++) {
+          const i = yy * w + xx;
+          const o = owner[i];
+          if (o < 0) continue;
+          const vx = xx - end[0];
+          const vy = yy - end[1];
+          const d = Math.hypot(vx, vy);
+          if (d < 1.5 || d > maxGap) continue;
+          // 自分自身の近くの部分にはつながない
+          if (o === k && Math.abs(index[i] - myIdx) < maxGap * 2.5) continue;
+          const cos = (vx * dx + vy * dy) / d;
+          if (cos < cosMax) continue;
+          const score = d * (2 - cos);
+          if (score < bestScore) {
+            bestScore = score;
+            best = i;
+          }
+        }
+      }
+      if (best < 0) continue;
+      // 向かい合う 2 つの端点が互いに同じ橋をかけないように
+      const key = Math.min(best, end[1] * w + end[0]) * 1e7 + Math.max(best, end[1] * w + end[0]);
+      if (usedTarget.has(key)) continue;
+      usedTarget.add(key);
+      if (atStart) s.freeStart = false;
+      else s.freeEnd = false;
+      bridges.push({ pts: [end, [best % w, Math.floor(best / w)]], freeStart: false, freeEnd: false });
+    }
+  });
+  return strokes.concat(bridges);
+}
+
+/** 点の列をなめらかにする（両端は動かさない）。radius は平均をとる前後の点の数 */
+export function smoothStroke(pts: Pt[], radius: number, passes = 2): Pt[] {
+  if (pts.length < 3 || radius < 1) return pts;
+  const closed = pts.length > 3 && pts[0][0] === pts[pts.length - 1][0] && pts[0][1] === pts[pts.length - 1][1];
+  let cur = pts.map((p) => [p[0], p[1]] as Pt);
+  const n = cur.length;
+  for (let pass = 0; pass < passes; pass++) {
+    const next = cur.map((p) => [p[0], p[1]] as Pt);
+    for (let k = closed ? 0 : 1; k < (closed ? n - 1 : n - 1); k++) {
+      // 端に近いところは窓を小さくして、端の位置がずれないようにする
+      const r = closed ? radius : Math.min(radius, k, n - 1 - k);
+      let sx = 0, sy = 0, c = 0;
+      for (let j = -r; j <= r; j++) {
+        let m = k + j;
+        if (closed) m = ((m % (n - 1)) + (n - 1)) % (n - 1);
+        sx += cur[m][0];
+        sy += cur[m][1];
+        c++;
+      }
+      next[k] = [sx / c, sy / c];
+    }
+    if (closed) next[n - 1] = next[0];
+    cur = next;
+  }
+  return cur;
+}
+
+/**
+ * ストロークを丸いペンで描く。coverage（0〜1）に、濃い方を残す形で書き込む。
+ * taper: 線の端（どこにもつながらない端）を細くする長さ（px）。0 で同じ太さのまま。
+ */
+export function drawStrokes(coverage: Float32Array, w: number, h: number, strokes: Stroke[], radius: number, taper: number): void {
+  const minR = Math.max(0.6, radius * 0.45);
+  for (const s of strokes) {
+    const pts = s.pts;
+    if (pts.length === 0) continue;
+    // 端からの距離（弧長）
+    const acc = [0];
+    for (let k = 1; k < pts.length; k++) acc.push(acc[k - 1] + Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]));
+    const total = acc[acc.length - 1];
+    const tp = Math.min(taper, total * 0.35);
+    const rAt = (k: number) => {
+      let r = radius;
+      if (tp > 0) {
+        if (s.freeStart && acc[k] < tp) r = Math.min(r, minR + (radius - minR) * (acc[k] / tp));
+        if (s.freeEnd && total - acc[k] < tp) r = Math.min(r, minR + (radius - minR) * ((total - acc[k]) / tp));
+      }
+      return r;
+    };
+    if (pts.length === 1) {
+      capsule(coverage, w, h, pts[0], pts[0], radius, radius);
+      continue;
+    }
+    for (let k = 1; k < pts.length; k++) capsule(coverage, w, h, pts[k - 1], pts[k], rAt(k - 1), rAt(k));
+  }
+}
+
+/** 2 点を結ぶ、両端の半径が r0・r1 のカプセル形を描く（縁は 1px なめらか） */
+function capsule(cov: Float32Array, w: number, h: number, a: Pt, b: Pt, r0: number, r1: number) {
+  const rm = Math.max(r0, r1);
+  const x0 = Math.max(0, Math.floor(Math.min(a[0], b[0]) - rm - 1));
+  const x1 = Math.min(w - 1, Math.ceil(Math.max(a[0], b[0]) + rm + 1));
+  const y0 = Math.max(0, Math.floor(Math.min(a[1], b[1]) - rm - 1));
+  const y1 = Math.min(h - 1, Math.ceil(Math.max(a[1], b[1]) + rm + 1));
+  const vx = b[0] - a[0];
+  const vy = b[1] - a[1];
+  const ll = vx * vx + vy * vy;
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      let t = ll > 0 ? ((x - a[0]) * vx + (y - a[1]) * vy) / ll : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const px = a[0] + vx * t - x;
+      const py = a[1] + vy * t - y;
+      const r = r0 + (r1 - r0) * t;
+      const ink = r + 0.5 - Math.sqrt(px * px + py * py);
+      if (ink <= 0) continue;
+      const i = y * w + x;
+      const v = ink >= 1 ? 1 : ink;
+      if (v > cov[i]) cov[i] = v;
+    }
+  }
+}
