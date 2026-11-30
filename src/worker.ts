@@ -1,5 +1,5 @@
 // 画面が固まらないよう、線画化は Web Worker で行う
-import { computeEdgeMaps, renderLineArt, type EdgeMaps, type LineArtParams } from './lineart';
+import { computeEdgeMaps, renderLineArt, renderRestoreLayer, type EdgeMaps, type LineArtParams } from './lineart';
 
 export type WorkerRequest =
   | { type: 'load'; id: number; width: number; height: number; pixels: ArrayBuffer; sourceScale: number }
@@ -11,6 +11,7 @@ export type WorkerResponse =
   | { type: 'error'; id: number; message: string };
 
 let maps: EdgeMaps | null = null;
+let restoreLayer: Uint8ClampedArray | null = null;
 
 const post = (msg: WorkerResponse, transfer: Transferable[] = []) =>
   (self as unknown as Worker).postMessage(msg, transfer);
@@ -19,15 +20,18 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
   const msg = e.data;
   try {
     if (msg.type === 'load') {
+      restoreLayer = null;
       maps = computeEdgeMaps(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, msg.sourceScale);
       post({ type: 'loaded', id: msg.id });
     } else if (msg.type === 'render') {
       if (!maps) throw new Error('画像がまだ読み込まれていません');
       const out = renderLineArt(maps, msg.params);
-      // 「線をふやす」筆のために、細かさ最大の線画も作っておく（使う時だけ）
+      // 「線をふやす」筆のために、元の絵の線も渡す（使う時だけ）
+      // 元の絵の線の形そのもの（細かさ・太さに関係しないので、一度作ったら使い回す）
       let detail: Uint8ClampedArray | undefined;
       if (msg.withDetail) {
-        detail = msg.params.detail >= 10 ? out.slice() : renderLineArt(maps, { ...msg.params, detail: 10 });
+        restoreLayer ??= renderRestoreLayer(maps);
+        detail = restoreLayer.slice();
       }
       const transfer = [out.buffer as ArrayBuffer];
       if (detail) transfer.push(detail.buffer as ArrayBuffer);
