@@ -228,6 +228,33 @@ describe('lineart', () => {
     expect(inner).toBe(0);
   });
 
+  it('黒と濃い青の目は 1 つの面にまとまり、外の輪郭と中の白い光（丸の中の丸）だけになる', () => {
+    const w = 600, h = 600;
+    // 肌色の上に、黒いふち線で囲んだだ円の目。上は黒、下は濃い青、黒の中に白い光
+    const img = makeImage(w, h, (x, y) => {
+      const e = ((x - 300) / 40) ** 2 + ((y - 300) / 72) ** 2;
+      const hl = ((x - 296) / 13) ** 2 + ((y - 268) / 22) ** 2;
+      if (hl < 1) return [255, 255, 255];
+      if (e < 0.8) return y > 315 ? [20, 95, 120] : [25, 30, 40];
+      if (e < 1) return [30, 25, 25];
+      return [240, 180, 130];
+    });
+    const out = renderLineArt(computeEdgeMaps(img, w, h, 4), { thickness: 3, detail: 5, centerLine: true });
+    const near = (x0: number, y0: number, r = 6) => {
+      for (let y = y0 - r; y <= y0 + r; y++) for (let x = x0 - r; x <= x0 + r; x++) if (isBlack(out, w, x, y)) return true;
+      return false;
+    };
+    // 白い光は上下左右どこにも線があって、閉じた丸になる
+    expect(near(296, 246)).toBe(true);
+    expect(near(296, 290)).toBe(true);
+    expect(near(283, 268)).toBe(true);
+    expect(near(309, 268)).toBe(true);
+    // 黒と濃い青のさかいめ（目の真ん中あたり）には線を引かない
+    let cut = 0;
+    for (let y = 295; y <= 335; y++) for (let x = 280; x <= 320; x++) if (isBlack(out, w, x, y)) cut++;
+    expect(cut).toBe(0);
+  });
+
   it('線の合流点が黒い塊にならない', () => {
     const w = 600, h = 600;
     // 太めの線が T 字に合流する（合流点は線より太くなる）
