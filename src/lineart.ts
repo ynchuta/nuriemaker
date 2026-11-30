@@ -507,10 +507,49 @@ export function pruneSpurs(
  * 中間データとパラメータから線画を作る。戻り値は RGBA（白地に黒線、縁は少しなめらか）。
  */
 export function renderLineArt(maps: EdgeMaps, params: LineArtParams): Uint8ClampedArray {
-  const { width: w, height: h, line, colorEdge, lineRadius } = maps;
+  const { width: w, height: h, lineRadius } = maps;
   const n = w * h;
-  const th = thresholdsFor(params.detail);
   const centerLine = params.centerLine ?? true;
+  const mask = detectLineMask(maps, params.detail);
+
+  // 5. 中心線モード: 見つけた線を 1 本 1 本のストロークとしてなぞり直す（ペンで描き直す）
+  if (centerLine) return strokeRender(mask, w, h, lineRadius, params);
+
+  // 6. 線を太らせる。距離変換を使うと丸いペンでなぞったような太り方になる
+  const radius = radiusFor(params.thickness, w, h);
+  const dist = distanceTransform(mask, w, h);
+  const out = new Uint8ClampedArray(n * 4);
+  for (let i = 0; i < n; i++) {
+    // 縁を 1px ぶんなめらかにする
+    const ink = clamp(radius + 1 - dist[i], 0, 1);
+    writeGray(out, i, ink);
+  }
+  return out;
+}
+
+/**
+ * 拡大画面の「線をふやす」筆で重ねる線。
+ * なぞり直し（細線化）をする前の、元の絵で見つかった線の形そのもの（細かさ最大で検出）。
+ * 自動の線画では消えたり形が崩れたりする目・口・小さな線も、元の絵のとおりに出る。
+ */
+export function renderRestoreLayer(maps: EdgeMaps): Uint8ClampedArray {
+  const { width: w, height: h } = maps;
+  const n = w * h;
+  const mask = detectLineMask(maps, 10);
+  // 縁を少しなめらかにする（線の内側からの距離で濃さを決める）
+  const white = new Uint8Array(n);
+  for (let i = 0; i < n; i++) white[i] = mask[i] ? 0 : 1;
+  const inside = distanceTransform(white, w, h);
+  const out = new Uint8ClampedArray(n * 4);
+  for (let i = 0; i < n; i++) writeGray(out, i, mask[i] ? clamp(inside[i] + 0.5, 0, 1) : 0);
+  return out;
+}
+
+/** 元の絵から線のある所を見つけて、白黒の mask（1 = 線）にする（なぞり直し前） */
+function detectLineMask(maps: EdgeMaps, detail: number): Uint8Array {
+  const { width: w, height: h, line, colorEdge } = maps;
+  const n = w * h;
+  const th = thresholdsFor(detail);
 
   // 3. 白黒にする。はっきりした線（強）から、つながっている薄めの線（弱）までたどって残す
   //    （ヒステリシスしきい値。線が途切れ途切れになるのを防ぐ）
@@ -567,20 +606,7 @@ export function renderLineArt(maps: EdgeMaps, params: LineArtParams): Uint8Clamp
   //     ふつう捨てるが、「細長い線の形」をしていて、まわりより十分暗いものは残す
   rescueFaintStrokes(mask, maps, th.lineThreshold);
   debugStages.sink?.('cleaned', mask.slice());
-
-  // 5. 中心線モード: 見つけた線を 1 本 1 本のストロークとしてなぞり直す（ペンで描き直す）
-  if (centerLine) return strokeRender(mask, w, h, lineRadius, params);
-
-  // 6. 線を太らせる。距離変換を使うと丸いペンでなぞったような太り方になる
-  const radius = radiusFor(params.thickness, w, h);
-  const dist = distanceTransform(mask, w, h);
-  const out = new Uint8ClampedArray(n * 4);
-  for (let i = 0; i < n; i++) {
-    // 縁を 1px ぶんなめらかにする
-    const ink = clamp(radius + 1 - dist[i], 0, 1);
-    writeGray(out, i, ink);
-  }
-  return out;
+  return mask;
 }
 
 /**
