@@ -201,4 +201,49 @@ describe('lineart', () => {
     for (let y = 285; y <= 315; y++) for (let x = 585; x <= 615; x++) if (isBlack(out, w, x, y)) blob++;
     expect(blob).toBe(0);
   });
+
+  it('目の黒いところのような太い黒い面は、中心線ではなくふちをなぞる（白い光も残る）', () => {
+    const w = 600, h = 600;
+    // 肌色の上に、黒いだ円の目と白い光。拡大した画像を想定して sourceScale 4
+    const img = makeImage(w, h, (x, y) => {
+      const e = ((x - 300) / 32) ** 2 + ((y - 300) / 60) ** 2;
+      const hl = ((x - 296) / 12) ** 2 + ((y - 275) / 20) ** 2;
+      if (hl < 1) return [255, 255, 255];
+      if (e < 1) return [20, 30, 40];
+      return [240, 180, 130];
+    });
+    const out = renderLineArt(computeEdgeMaps(img, w, h, 4), { thickness: 3, detail: 5, centerLine: true });
+    // 目のふち（左右）に線がある
+    const near = (x0: number, y0: number) => {
+      for (let y = y0 - 8; y <= y0 + 8; y++) for (let x = x0 - 8; x <= x0 + 8; x++) if (isBlack(out, w, x, y)) return true;
+      return false;
+    };
+    expect(near(268, 300)).toBe(true);
+    expect(near(332, 300)).toBe(true);
+    // 白い光のふちにも線がある
+    expect(near(296, 255)).toBe(true);
+    // 黒い面の中（ふちから離れたところ）は塗りつぶさず、中心線も引かない
+    let inner = 0;
+    for (let y = 312; y <= 340; y++) for (let x = 290; x <= 310; x++) if (isBlack(out, w, x, y)) inner++;
+    expect(inner).toBe(0);
+  });
+
+  it('線の合流点が黒い塊にならない', () => {
+    const w = 600, h = 600;
+    // 太めの線が T 字に合流する（合流点は線より太くなる）
+    const img = makeImage(w, h, (x, y) => {
+      if (y >= 290 && y < 310 && x > 100 && x < 500) return [0, 0, 0];
+      if (x >= 292 && x < 308 && y >= 300 && y < 500) return [0, 0, 0];
+      return [255, 255, 255];
+    });
+    const out = renderLineArt(computeEdgeMaps(img, w, h, 4), { thickness: 3, detail: 5, centerLine: true });
+    const ink = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) ink[i] = out[i * 4] < 128 ? 0 : 1;
+    // 黒いところの太さ（白からの距離の最大）が、ふつうの線の太さとほぼ同じ
+    const d = distanceTransform(ink, w, h);
+    let maxD = 0, lineD = 0;
+    for (let i = 0; i < w * h; i++) if (d[i] > maxD) maxD = d[i];
+    for (let x = 150; x < 250; x++) for (let y = 280; y <= 320; y++) lineD = Math.max(lineD, d[y * w + x]);
+    expect(maxD).toBeLessThanOrEqual(lineD + 1.5);
+  });
 });

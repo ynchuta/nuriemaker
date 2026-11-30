@@ -406,3 +406,127 @@ export function smoothKeepingCorners(pts: Pt[], radius: number, corners: number[
   if (closed) out[out.length - 1] = out[0];
   return out;
 }
+
+// ---- ベジェ曲線あてはめ（点を減らしてなめらかな曲線にする） ----
+type V = [number, number];
+const vsub = (a: V, b: V): V => [a[0] - b[0], a[1] - b[1]];
+const vadd = (a: V, b: V): V => [a[0] + b[0], a[1] + b[1]];
+const vmul = (a: V, s: number): V => [a[0] * s, a[1] * s];
+const vdot = (a: V, b: V) => a[0] * b[0] + a[1] * b[1];
+const vlen = (a: V) => Math.hypot(a[0], a[1]);
+const vnorm = (a: V): V => { const l = vlen(a) || 1; return [a[0] / l, a[1] / l]; };
+export type Bezier = [V, V, V, V];
+function bez(b: Bezier, t: number): V {
+  const mt = 1 - t;
+  const a = mt * mt * mt, c = 3 * mt * mt * t, d = 3 * mt * t * t, e = t * t * t;
+  return [a * b[0][0] + c * b[1][0] + d * b[2][0] + e * b[3][0], a * b[0][1] + c * b[1][1] + d * b[2][1] + e * b[3][1]];
+}
+function bezD1(b: Bezier, t: number): V {
+  const mt = 1 - t;
+  return vadd(vadd(vmul(vsub(b[1], b[0]), 3 * mt * mt), vmul(vsub(b[2], b[1]), 6 * mt * t)), vmul(vsub(b[3], b[2]), 3 * t * t));
+}
+function bezD2(b: Bezier, t: number): V {
+  return vadd(vmul(vadd(vsub(b[2], vmul(b[1], 2)), b[0]), 6 * (1 - t)), vmul(vadd(vsub(b[3], vmul(b[2], 2)), b[1]), 6 * t));
+}
+function chordParams(p: V[], a: number, b: number): number[] {
+  const u = [0];
+  for (let i = a + 1; i <= b; i++) u.push(u[u.length - 1] + vlen(vsub(p[i], p[i - 1])));
+  const L = u[u.length - 1] || 1;
+  return u.map((x) => x / L);
+}
+function generate(p: V[], a: number, b: number, u: number[], t1: V, t2: V): Bezier {
+  const p0 = p[a], p3 = p[b];
+  let c00 = 0, c01 = 0, c11 = 0, x0 = 0, x1 = 0;
+  for (let i = 0; i < u.length; i++) {
+    const t = u[i], mt = 1 - t;
+    const A1 = vmul(t1, 3 * mt * mt * t), A2 = vmul(t2, 3 * mt * t * t);
+    c00 += vdot(A1, A1); c01 += vdot(A1, A2); c11 += vdot(A2, A2);
+    const tmp = vsub(p[a + i], vadd(vmul(p0, mt * mt * mt + 3 * mt * mt * t), vmul(p3, 3 * mt * t * t + t * t * t)));
+    x0 += vdot(A1, tmp); x1 += vdot(A2, tmp);
+  }
+  const det = c00 * c11 - c01 * c01;
+  let al = det === 0 ? 0 : (x0 * c11 - x1 * c01) / det;
+  let ar = det === 0 ? 0 : (c00 * x1 - c01 * x0) / det;
+  const seg = vlen(vsub(p3, p0));
+  const eps = 1e-6 * seg;
+  if (al < eps || ar < eps || al > seg * 2 || ar > seg * 2) al = ar = seg / 3;
+  return [p0, vadd(p0, vmul(t1, al)), vadd(p3, vmul(t2, ar)), p3];
+}
+function maxErr(p: V[], a: number, b: number, bz: Bezier, u: number[]): [number, number] {
+  let m = 0, at = Math.floor((a + b) / 2);
+  for (let i = a + 1; i < b; i++) {
+    const d = vlen(vsub(bez(bz, u[i - a]), p[i]));
+    if (d > m) { m = d; at = i; }
+  }
+  return [m, at];
+}
+function reparam(p: V[], a: number, bz: Bezier, u: number[]): number[] {
+  return u.map((t, k) => {
+    const d = vsub(bez(bz, t), p[a + k]);
+    const d1 = bezD1(bz, t), d2 = bezD2(bz, t);
+    const num = vdot(d, d1), den = vdot(d1, d1) + vdot(d, d2);
+    if (Math.abs(den) < 1e-9) return t;
+    const nt = t - num / den;
+    return nt < 0 ? 0 : nt > 1 ? 1 : nt;
+  });
+}
+function tangentAt(p: V[], i: number, dir: 1 | -1, lo: number, hi: number, reach: number): V {
+  // 端から reach ぶん先の点への向き（数点ぶん平均して、ギザギザに引っぱられないようにする）
+  let j = i, acc = 0;
+  while (j + dir >= lo && j + dir <= hi && acc < reach) { acc += vlen(vsub(p[j + dir], p[j])); j += dir; }
+  return vnorm(vsub(p[j], p[i]));
+}
+function fitRange(p: V[], a: number, b: number, t1: V, t2: V, err: number, out: Bezier[], reach: number, depth: number) {
+  if (b - a === 1) {
+    const d = vlen(vsub(p[b], p[a])) / 3;
+    out.push([p[a], vadd(p[a], vmul(t1, d)), vadd(p[b], vmul(t2, d)), p[b]]);
+    return;
+  }
+  let u = chordParams(p, a, b);
+  let bz = generate(p, a, b, u, t1, t2);
+  let [e, split] = maxErr(p, a, b, bz, u);
+  if (e < err) { out.push(bz); return; }
+  if (e < err * 4) {
+    for (let k = 0; k < 6; k++) {
+      u = reparam(p, a, bz, u);
+      bz = generate(p, a, b, u, t1, t2);
+      [e, split] = maxErr(p, a, b, bz, u);
+      if (e < err) { out.push(bz); return; }
+    }
+  }
+  if (depth > 40) { out.push(bz); return; }
+  // いちばんずれた点で 2 つに分ける。分け目の向きは前後の点から決める（なめらかにつながる）
+  const tc = vnorm(vsub(p[Math.min(b, split + 1)], p[Math.max(a, split - 1)]));
+  fitRange(p, a, split, t1, vmul(tc, -1), err, out, reach, depth + 1);
+  fitRange(p, split, b, tc, t2, err, out, reach, depth + 1);
+}
+/** 点の列を、ずれが err 以内のベジェ曲線の列にする。corners の点では向きを折ってよい（角） */
+export function fitBeziers(pts: Pt[], err: number, corners: number[], reach: number): Bezier[] {
+  const p = pts.map((q) => [q[0], q[1]] as V);
+  const out: Bezier[] = [];
+  const cuts = [0, ...corners.filter((c) => c > 0 && c < p.length - 1), p.length - 1];
+  const closed = p.length > 3 && p[0][0] === p[p.length - 1][0] && p[0][1] === p[p.length - 1][1] && corners.length === 0;
+  for (let k = 0; k + 1 < cuts.length; k++) {
+    const a = cuts[k], b = cuts[k + 1];
+    if (b <= a) continue;
+    let t1 = tangentAt(p, a, 1, a, b, reach), t2 = tangentAt(p, b, -1, a, b, reach);
+    if (closed) {
+      // 閉じた輪は継ぎ目もなめらかに
+      const n = p.length - 1;
+      const tc = vnorm(vsub(p[1], p[n - 1]));
+      t1 = tc; t2 = vmul(tc, -1);
+    }
+    fitRange(p, a, b, t1, t2, err, out, reach, 0);
+  }
+  return out;
+}
+/** ベジェ曲線の列を、step 間隔くらいの点の列に戻す（描くため） */
+export function sampleBeziers(bs: Bezier[], step: number): Pt[] {
+  const out: Pt[] = [];
+  for (const b of bs) {
+    const L = vlen(vsub(b[1], b[0])) + vlen(vsub(b[2], b[1])) + vlen(vsub(b[3], b[2]));
+    const n = Math.max(1, Math.ceil(L / step));
+    for (let i = out.length ? 1 : 0; i <= n; i++) out.push(bez(b, i / n) as Pt);
+  }
+  return out;
+}
