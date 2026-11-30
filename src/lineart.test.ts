@@ -182,4 +182,23 @@ describe('lineart', () => {
     for (let y = 186; y <= 192; y++) if (isBlack(out, w, 190, y) || isBlack(out, w, 210, y)) mouth = true;
     expect(mouth).toBe(true);
   });
+
+  it('とても薄い短い線（小さく描かれた口）も、ほかの線とつながっていなくても残す', () => {
+    const w = 800, h = 600;
+    // 肌色の上に、うすい色の短い口の線だけがぽつんとある（拡大した画像を想定して sourceScale 2.5）
+    // 同じくらいの濃さの丸いぼんやりした影は、線ではないので出さない
+    const img = makeImage(w, h, (x, y) => {
+      if (y >= 300 && y < 304 && x >= 380 && x < 420) return [200, 150, 135];
+      const d = Math.hypot(x - 600, y - 300);
+      if (d < 8) return [200, 150, 135];
+      return [250, 222, 205];
+    });
+    const out = renderLineArt(computeEdgeMaps(img, w, h, 2.5), { thickness: 3, detail: 5, centerLine: true });
+    let mouth = 0;
+    for (let y = 290; y <= 314; y++) for (let x = 370; x <= 430; x++) if (isBlack(out, w, x, y)) mouth++;
+    expect(mouth).toBeGreaterThan(30);
+    let blob = 0;
+    for (let y = 285; y <= 315; y++) for (let x = 585; x <= 615; x++) if (isBlack(out, w, x, y)) blob++;
+    expect(blob).toBe(0);
+  });
 });

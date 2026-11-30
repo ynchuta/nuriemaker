@@ -65,6 +65,15 @@ const TRACK_RATIO = 0.25;
 const TRACK_CONTRAST = 45;
 /** 境目の追跡: 暗い側がこれより暗い「暗い面」（黒い髪・黒い服など）の境目だけをたどる（0〜255） */
 const TRACK_DARK = 70;
+/** うすい線の拾い直し: 弱い線とみなす強さ（暗い線のしきい値に対する割合） */
+const FAINT_RATIO = 0.45;
+/** うすい線の拾い直し: かたまりのいちばん強いところが、暗い線のしきい値のこの割合以上 */
+const FAINT_PEAK = 0.7;
+/** うすい線の拾い直し: 長さの範囲（長辺 1600px 換算の px）。小さな口・鼻くらいの長さ */
+const FAINT_MIN_LEN = 8;
+const FAINT_MAX_LEN = 80;
+/** うすい線の拾い直し: 長さが太さの何倍以上なら「線の形」とみなすか */
+const FAINT_ASPECT = 3;
 
 /** なぞり直し: これより短い線のまとまりは捨てる（長辺 1600px 換算、細かさ 1 → 10） */
 const STROKE_MIN_LEN = [16, 6];
@@ -554,6 +563,9 @@ export function renderLineArt(maps: EdgeMaps, params: LineArtParams): Uint8Clamp
   const sizeScale = Math.max(w, h) / 1600;
   debugStages.sink?.('binary', mask.slice());
   removeSmallComponents(mask, w, h, Math.max(2, Math.round(th.minArea * sizeScale ** 2)));
+  // 3c. うすい短い線（小さく描かれた口・鼻など）を拾い直す。どの強い線にもつながっていない弱い線は
+  //     ふつう捨てるが、「細長い線の形」をしていて、まわりより十分暗いものは残す
+  rescueFaintStrokes(mask, maps, th.lineThreshold);
   debugStages.sink?.('cleaned', mask.slice());
 
   // 5. 中心線モード: 見つけた線を 1 本 1 本のストロークとしてなぞり直す（ペンで描き直す）
@@ -635,6 +647,67 @@ export function trackBoundaries(mask: Uint8Array, maps: EdgeMaps, minEdge: numbe
         stack.push(j);
       }
     }
+  }
+}
+
+/**
+ * どの線ともつながっていない、うすい線のかたまりのうち「細長い線の形」のものを mask に足す（mask を直接書き換える）。
+ *   - 暗い線の強さが lineThreshold × FAINT_RATIO を超える画素のかたまりで、まだ線になっていないもの
+ *   - 長さ（いちばん長い向きの広がり）が FAINT_MIN_LEN 以上、FAINT_MAX_LEN 以下（長辺 1600px 換算）
+ *   - 太さ（面積 ÷ 長さ）が線らしく細く、長さが太さの FAINT_ASPECT 倍以上
+ *   - かたまりの中でいちばん強いところが lineThreshold × FAINT_PEAK 以上（ノイズのような、全体にうすいものは捨てる）
+ */
+export function rescueFaintStrokes(mask: Uint8Array, maps: EdgeMaps, lineThreshold: number): void {
+  const { width: w, height: h, line } = maps;
+  const n = w * h;
+  const sizeScale = Math.max(w, h) / 1600;
+  const src = maps.sourceScale ?? 1;
+  const lo = lineThreshold * FAINT_RATIO;
+  const cand = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (!mask[i] && line[i] > lo) cand[i] = 1;
+  // 強い線のすぐそばのものは、つながりそこねた線の一部なので対象外（それは境目の追跡などの担当）
+  const nearMask = distanceTransform(mask, w, h);
+  const visited = new Uint8Array(n);
+  const stack: number[] = [];
+  const members: number[] = [];
+  const maxWidth = Math.max(2.5, 1.6 * src);
+  for (let start = 0; start < n; start++) {
+    if (!cand[start] || visited[start]) continue;
+    stack.length = 0;
+    members.length = 0;
+    stack.push(start);
+    visited[start] = 1;
+    let peak = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, touches = false;
+    while (stack.length) {
+      const i = stack.pop()!;
+      members.push(i);
+      const x = i % w, y = (i - x) / w;
+      sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
+      if (line[i] > peak) peak = line[i];
+      if (nearMask[i] <= 2) touches = true;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= w) continue;
+          const j = yy * w + xx;
+          if (cand[j] && !visited[j]) { visited[j] = 1; stack.push(j); }
+        }
+      }
+    }
+    if (touches || peak < lineThreshold * FAINT_PEAK) continue;
+    // 形: 主軸方向の広がりから長さを、面積 ÷ 長さから太さを見積もる
+    const a = members.length;
+    const mx = sx / a, my = sy / a;
+    const cxx = sxx / a - mx * mx, cyy = syy / a - my * my, cxy = sxy / a - mx * my;
+    const tr = cxx + cyy;
+    const l1 = tr / 2 + Math.sqrt(Math.max(0, (tr * tr) / 4 - (cxx * cyy - cxy * cxy)));
+    const length = Math.sqrt(12 * l1); // 一様な線分なら長さ² / 12 が分散
+    const width = a / Math.max(1, length);
+    if (length < FAINT_MIN_LEN * sizeScale || length > FAINT_MAX_LEN * sizeScale) continue;
+    if (width > maxWidth || length < width * FAINT_ASPECT) continue;
+    for (const i of members) mask[i] = 1;
   }
 }
 
