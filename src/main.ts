@@ -131,7 +131,7 @@ worker.onerror = () => {
 
 // 線画の元データ（白黒）。線の色を変えるときは、これに色を付け直すだけで済む
 let lastResult: { w: number; h: number; pixels: Uint8ClampedArray } | null = null;
-/** 細かさ最大の線画（「線をふやす」筆で使う。使うまでは作らない） */
+/** 元の絵の線の形そのもの（「線をふやす」筆で使う。使うまでは作らない） */
 let detailResult: Uint8ClampedArray | null = null;
 /** 拡大画面で手直しした所（touchup.ts 参照）。画像や切り抜きを変えると消える */
 let editMask: Int8Array | null = null;
@@ -204,7 +204,7 @@ const TOOL_HINTS: Record<Tool, string> = {
   restore: '線が足りない所をなぞると、元の絵の線が出てきます',
 };
 
-/** 「線をふやす」筆のために、細かさ最大の線画も作る必要があるか */
+/** 「線をふやす」筆のために、元の絵の線も作る必要があるか */
 function needDetail(): boolean {
   return tool === 'restore' || (editMask !== null && hasValue(editMask, RESTORE));
 }
@@ -251,7 +251,7 @@ function setTool(next: Tool) {
   zoomOverlay.dataset.tool = next;
   zoomHint.textContent = TOOL_HINTS[next];
   brushRing.hidden = true;
-  // 線をふやす筆を選んだら、細かさ最大の線画を先に作っておく
+  // 線をふやす筆を選んだら、元の絵の線を先に作っておく
   if (next === 'restore' && !detailResult) requestRender();
 }
 document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => {
@@ -272,7 +272,7 @@ $<HTMLButtonElement>('zoom-close').addEventListener('click', () => {
   brushRing.hidden = true;
   document.body.classList.remove('no-scroll');
   if (tool === 'restore' && !needDetail()) {
-    tool = 'move'; // 使わなかったなら、細かさ最大の線画はもう作らない
+    tool = 'move'; // 使わなかったなら、元の絵の線はもう作らない
   }
 });
 window.addEventListener('resize', () => {
@@ -423,6 +423,10 @@ const endPointer = (e: PointerEvent) => {
   }
   if (pointers.size === 0 || gesture?.kind === 'pinch') gesture = null;
 };
+// iPhone の Safari は touch-action: none だけでは中のスクロールや画面全体の拡大が起きることがあり、
+// そうなると指で塗る操作が途中で打ち切られる（pointercancel）。指の動きは自前で扱うので、標準の動きを止める
+zoomScroller.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+zoomOverlay.addEventListener('gesturestart', (e) => e.preventDefault());
 zoomScroller.addEventListener('pointerup', endPointer);
 zoomScroller.addEventListener('pointercancel', endPointer);
 zoomScroller.addEventListener('pointerleave', (e) => {
