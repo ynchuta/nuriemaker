@@ -105,6 +105,10 @@ export const REGION = {
   darkGray: 90,
   /** となりあう黒っぽい面をまとめるのは、合わせてこの大きさ（元画像の px²）まで。瞳くらい */
   darkMergeMax: 400,
+  /** 目の黒いところとしてまとめる面の明るさの上限（黒・濃い青・そのにじみ） */
+  eyeGray: 130,
+  /** 目としてまとめる面の合計の広さの上限（拡大前の画素数。黒い髪のような大きな面はまとめない） */
+  eyeMergeMax: 1200,
   /** 塗る面の中の暗い線は、面の平均よりこれ以上暗いところだけ（0〜255） */
   inkContrast: 25,
   /** 面積 ÷ 太さ² がこれ以上なら「長い帯」（輪郭線のつながりなど） */
@@ -1062,35 +1066,31 @@ function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
     if (dark[r] && (maxIn[r] <= wmax || (longish && thick / 2 <= wmax * REGION.longThickK))) inkRegion[r] = 1;
     else if (inkCnt[r] > seg.size[r] * 0.5 && (maxIn[r] <= wmax || (longish && (dark[r] || thick / 2 <= wmax)))) inkRegion[r] = 1;
   }
+  // 目の黒いところが、まわりの黒いふち線と 1 つの領域になって「線」と判定されたもの（太い部分がある小さな面）が、
+  // 濃い青などの暗い面と接していれば、線ではなく目の面に戻す（あとで 1 つの目にまとめる）
+  {
+    const eyeMax = REGION.eyeMergeMax * src * src;
+    const fatInk = (r: number) => inkRegion[r] && dark[r] && seg.size[r] <= eyeMax && maxIn[r] > wmax * 1.5;
+    const solidEye = (r: number) => !inkRegion[r] && seg.size[r] <= eyeMax && meanGray[r] < REGION.eyeGray;
+    const demote = new Uint8Array(R);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x, a = seg.label[i];
+      for (const j of [x + 1 < w ? i + 1 : -1, y + 1 < h ? i + w : -1]) {
+        if (j < 0) continue;
+        const b = seg.label[j];
+        if (a === b) continue;
+        if (fatInk(a) && solidEye(b)) demote[a] = 1;
+        if (fatInk(b) && solidEye(a)) demote[b] = 1;
+      }
+    }
+    for (let r = 0; r < R; r++) if (demote[r]) inkRegion[r] = 0;
+  }
   for (let i = 0; i < n; i++) {
     const r = seg.label[i];
     if (inkRegion[r]) ink[i] = 1;
     else if (dark[r]) ink[i] = 0; // 太い暗い面の中は線にしない（ふちを境目として描く）
     // 塗る面（口の中など）の中では、面の色よりはっきり暗いところだけを線とみなす
     else if (ink[i] && gray && gray[i] > meanGray[r] - REGION.inkContrast) ink[i] = 0;
-  }
-  // 太い黒っぽい面どうし（瞳の黒と濃い青など）は 1 つの面にまとめる。子どもには同じ「目の黒いところ」なので
-  {
-    const par = new Int32Array(R);
-    for (let r = 0; r < R; r++) par[r] = r;
-    const find = (r: number) => { while (par[r] !== r) { par[r] = par[par[r]]; r = par[r]; } return r; };
-    // 目くらいの小さな面だけ（黒い髪のような大きな面はまとめない）
-    const smallMax = REGION.darkMergeMax * src * src;
-    const usz = Float64Array.from(seg.size);
-    const solidDark = (r: number) => dark[r] && !inkRegion[r] && seg.size[r] <= smallMax;
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const i = y * w + x, a = seg.label[i];
-      if (!solidDark(a)) continue;
-      for (const j of [x + 1 < w ? i + 1 : -1, y + 1 < h ? i + w : -1]) {
-        if (j < 0) continue;
-        const b = seg.label[j];
-        if (b !== a && solidDark(b)) {
-          const ra = find(a), rb = find(b);
-          if (ra !== rb && usz[ra] + usz[rb] <= smallMax) { par[rb] = ra; usz[ra] += usz[rb]; }
-        }
-      }
-    }
-    for (let i = 0; i < n; i++) seg.label[i] = find(seg.label[i]);
   }
   // d. 線（ink）の画素を、まわりの領域から同時に広げて埋める。すると線の真ん中で領域どうしが出会い、
   //    境目が線の中心に来る（線のふちに沿った二重線が出ない）。線そのものも残すので、端が
@@ -1111,6 +1111,36 @@ function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
     }
     for (const [j, l] of claims) if (lab[j] < 0) { lab[j] = l; next.push(j); }
     front = next;
+  }
+  // e. 目の黒いところ（黒・濃い青・その間のにじみ）は、線をはさんでいても 1 つの面にまとめる。
+  //    子どもには同じ「目の黒いところ」なので、中の白い光（丸の中の丸）と外の輪郭だけが残る
+  {
+    const par = new Int32Array(R);
+    for (let r = 0; r < R; r++) par[r] = r;
+    const find = (r: number) => { while (par[r] !== r) { par[r] = par[par[r]]; r = par[r]; } return r; };
+    // 目くらいの小さな面だけ（黒い髪のような大きな面はまとめない）
+    const smallMax = REGION.eyeMergeMax * src * src;
+    const usz = Float64Array.from(seg.size);
+    const hasDark = Uint8Array.from(dark);
+    const eyeish = (r: number) => !inkRegion[r] && seg.size[r] <= smallMax && meanGray[r] < REGION.eyeGray;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x, a = lab[i];
+      if (a < 0 || !eyeish(a)) continue;
+      for (const j of [x + 1 < w ? i + 1 : -1, y + 1 < h ? i + w : -1]) {
+        if (j < 0) continue;
+        const b = lab[j];
+        if (b < 0 || b === a || !eyeish(b)) continue;
+        const ra = find(a), rb = find(b);
+        if (ra === rb || !(hasDark[ra] || hasDark[rb]) || usz[ra] + usz[rb] > smallMax) continue;
+        par[rb] = ra; usz[ra] += usz[rb]; hasDark[ra] = hasDark[ra] | hasDark[rb];
+      }
+    }
+      for (let i = 0; i < n; i++) if (lab[i] >= 0) {
+      const g = find(lab[i]);
+      // まとめた目の中の線（黒の上の黒い線）は見えないので消す
+      if (hasDark[g] && eyeish(lab[i])) ink[i] = 0;
+      lab[i] = g;
+    }
   }
   const mask = ink.slice();
   for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) {
