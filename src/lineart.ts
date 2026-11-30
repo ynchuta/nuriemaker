@@ -13,7 +13,8 @@
 //      瞳のような丸い塊や、目・口などの小さな部品は元の形のまま塗り足す（src/strokes.ts）
 //   6. （中心線モードでないとき）見つけた線をそのまま太らせる（「線の太さ」）
 
-import { closeGaps, drawStrokes, dropShortGroups, extendFreeEnds, findCorners, removeStaircase, smoothKeepingCorners, traceSkeleton } from './strokes';
+import { srm, mergeSmall, mergeShading, type Seg } from './segment';
+import { fitBeziers, sampleBeziers, closeGaps, drawStrokes, dropShortGroups, extendFreeEnds, findCorners, removeStaircase, smoothKeepingCorners, traceSkeleton } from './strokes';
 
 export interface LineArtParams {
   /** 線の太さ 1〜10 */
@@ -41,6 +42,8 @@ export interface EdgeMaps {
   gray?: Float32Array;
   /** 元画像 1px が作業用画像で何 px か */
   sourceScale?: number;
+  /** 少しぼかした色（1 画素 3 チャンネル RGB） */
+  rgb?: Float32Array;
 }
 
 /**
@@ -81,14 +84,42 @@ const STROKE_MIN_LEN = [16, 6];
 const GAP_CLOSE = 14;
 /** なぞり直し: 線の半径に足す分（長辺 1600px 換算） */
 const STROKE_EXTRA_RADIUS = 1.8;
-/** なぞり直し: 「塗り」にする塊の太さ（線とみなす太さの何倍より太いか） */
-const FILL_CORE_RATIO = 1.4;
 /** なぞり直し: 縦横ともこれより小さい塊（長辺 1600px 換算）は元の形のまま塗る */
 const SMALL_PART = 40;
 /** なぞり直し: どこでも埋める、ごく小さなすき間の面積（長辺 1600px 換算） */
 const TINY_HOLE_AREA = 20;
 /** なぞり直し: これ以上向きが変わる点は「角」として丸めない（度） */
 const CORNER_DEG = 30;
+/**
+ * 色の領域分け方式の調整値。[a, b] は「細かさ 1 のとき a、10 のとき b」
+ */
+export const REGION = {
+  /** 領域分け（SRM）の細かさ。大きいほど細かく分ける */
+  Q: [24, 160] as [number, number],
+  /** これより小さい領域は隣にまとめる（元画像の px²） */
+  minArea: [40, 12] as [number, number],
+  /** 影・ハイライトとみなして同じ領域にまとめる色相の差（度）と色の差（ΔE） */
+  shadeHue: [22, 12] as [number, number],
+  shadeDE: [40, 25] as [number, number],
+  /** 明るさ（0〜255）がこれより暗い領域は「黒っぽい」 */
+  darkGray: 90,
+  /** 面積 ÷ 太さ² がこれ以上なら「長い帯」（輪郭線のつながりなど） */
+  longRatio: 12,
+  /** 長い帯なら、線とみなす太さの上限をこの倍まで広げる（太い輪郭線） */
+  longThickK: 2.5,
+  /** 線のふちのにじみとみなす細い帯の太さの半分（元画像の px） */
+  sliverHalf: 1.0,
+  /** 境目の多数決ならしの回数 */
+  modePasses: 2,
+};
+/** ベジェ曲線をあてはめるときの、元の点からのずれの許容（元画像の px） */
+const CURVE_ERR = 0.8;
+/** 細線化の前に縁をならす強さ（元画像の px） */
+const PRESMOOTH = 0.5;
+/** 面（目の黒いところなど）とみなす芯: 広がり² ÷ 面積 がこれを超える細長いものは線 */
+const SOLID_ELONG = 10;
+/** 面とみなす最小の大きさ（線とみなす太さの何倍四方か） */
+const SOLID_AREA = 4;
 
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
@@ -320,7 +351,14 @@ export function computeEdgeMaps(rgba: Uint8ClampedArray, w: number, h: number, s
     }
   }
 
-  return { width: w, height: h, line, colorEdge: thinEdge, lineRadius, gray, sourceScale };
+  const rgb = new Float32Array(n * 3);
+  for (let c = 0; c < 3; c++) {
+    const ch = new Float32Array(n);
+    for (let i = 0; i < n; i++) ch[i] = rgba[i * 4 + c];
+    const b = gaussianBlur(ch, w, h, Math.max(0.7, 0.4 * sourceScale));
+    for (let i = 0; i < n; i++) rgb[i * 3 + c] = b[i];
+  }
+  return { width: w, height: h, line, colorEdge: thinEdge, lineRadius, gray, sourceScale, rgb };
 }
 
 /** 細かさ 1〜10 からしきい値類を決める */
@@ -512,6 +550,7 @@ export function renderLineArt(maps: EdgeMaps, params: LineArtParams): Uint8Clamp
   const th = thresholdsFor(params.detail);
   const centerLine = params.centerLine ?? true;
 
+  if (maps.rgb && centerLine) return regionRender(maps, params);
   // 3. 白黒にする。はっきりした線（強）から、つながっている薄めの線（弱）までたどって残す
   //    （ヒステリシスしきい値。線が途切れ途切れになるのを防ぐ）
   const mask = new Uint8Array(n);
@@ -569,7 +608,7 @@ export function renderLineArt(maps: EdgeMaps, params: LineArtParams): Uint8Clamp
   debugStages.sink?.('cleaned', mask.slice());
 
   // 5. 中心線モード: 見つけた線を 1 本 1 本のストロークとしてなぞり直す（ペンで描き直す）
-  if (centerLine) return strokeRender(mask, w, h, lineRadius, params);
+  if (centerLine) return strokeRender(mask, w, h, lineRadius, params, maps.sourceScale);
 
   // 6. 線を太らせる。距離変換を使うと丸いペンでなぞったような太り方になる
   const radius = radiusFor(params.thickness, w, h);
@@ -725,13 +764,15 @@ function writeGray(out: Uint8ClampedArray, i: number, ink: number) {
 }
 
 /**
- * 「なぞり直し」方式。
- *   a. 瞳のような丸い黒い塊は「塗り」として取り出す（線にすると輪っかになってしまうため）
- *   b. 線の中心線を取り出し、始点・終点・分かれ道で区切ったストロークに分ける
+ * 「なぞり直し」方式（線 1 本ずつベクトル化して引き直す）。
+ *   a. ほかの線から離れた小さな部品（鼻の穴など）は、元の形のまま「塗り足す」
+ *   b. 目の黒いところのような太い面は、中心線ではなくふち（輪郭）をなぞる。
+ *      それ以外は線の中心線を取り出し、始点・終点・分かれ道で区切ったストロークに分ける
  *   c. 短いゴミを捨て、途切れた端を近くの線につなぐ
- *   d. なめらかにして、同じ太さの丸ペンで引き直す（つながっていない端は少し細く）
+ *   d. 中心線に沿って拾った点を、ずれが小さい範囲で少ない頂点のベジェ曲線にまとめ（点を減らしてカーブを整える）、
+ *      同じ太さの丸ペンで引き直す（つながっていない端は少し細く）
  */
-function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number, params: LineArtParams): Uint8ClampedArray {
+function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number, params: LineArtParams, srcScale?: number): Uint8ClampedArray {
   const n = w * h;
   const sizeScale = Math.max(w, h) / 1600;
   const t = clamp((params.detail - 1) / 9, 0, 1);
@@ -739,32 +780,23 @@ function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number
   const radius = centerRadiusFor(params.thickness, w, h) + STROKE_EXTRA_RADIUS * sizeScale;
   const halfWidth = Math.max(4, lineRadius * 0.4 + 1, radius + 1);
 
-  // a. 塗り: 太さが halfWidth を超える芯のうち、丸っこいもの
+  // 線の内側の深さ（縁からの距離）
   const white = new Uint8Array(n);
   for (let i = 0; i < n; i++) white[i] = mask[i] ? 0 : 1;
   const inside = distanceTransform(white, w, h);
-  // 細長いかどうかは「線とみなす太さ」で切った芯で判断し、塗りにするのはそのうち特に太いところだけ
-  const base = new Uint8Array(n);
-  for (let i = 0; i < n; i++) if (inside[i] > halfWidth) base[i] = 1;
-  const elongated = base.slice();
+  // 太い線（細長い芯）。このまわりだけ、細くする前にすき間を埋めて縁をならす
+  const elongated = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (inside[i] > halfWidth) elongated[i] = 1;
   keepElongatedComponents(elongated, w, h, halfWidth * 6);
-  const fillT = halfWidth * FILL_CORE_RATIO;
-  const core = new Uint8Array(n);
-  for (let i = 0; i < n; i++) if (base[i] && !elongated[i] && inside[i] > fillT) core[i] = 1;
-  const fill = new Float32Array(n);
-  let anyFill = false;
-  for (let i = 0; i < n; i++) if (core[i]) { anyFill = true; break; }
-  // 小さな部品（目・眉・口など、ほかの線から離れた小さな塊）は、なぞらずに元の形のまま「塗り足す」。
+  // a. 小さな部品（目・眉・口など、ほかの線から離れた小さな塊）は、なぞらずに元の形のまま「塗り足す」。
   // 細線化すると形が崩れたり、短すぎて消えたりするため
   const big = mask.slice();
   keepElongatedComponents(big, w, h, SMALL_PART * sizeScale);
-  for (let i = 0; i < n; i++) if (mask[i] && !big[i]) { core[i] = 1; anyFill = true; }
+  const fill = new Float32Array(n);
+  let anyFill = false;
+  for (let i = 0; i < n; i++) if (mask[i] && !big[i]) { fill[i] = 1; anyFill = true; }
   if (anyFill) {
-    // 芯を元の太さまで戻す（芯は縁から fillT 以上内側なので、その分広げる）
-    const distToCore = distanceTransform(core, w, h);
-    const reach = fillT + 1.5;
-    // （core が空のときは距離がとても大きくなるので、塗りは増えない）
-    for (let i = 0; i < n; i++) if (mask[i] && distToCore[i] <= reach) fill[i] = 1;
+    // （以前は線の交わりなどの太い芯も「塗り」にしていたが、線の途中に黒い塊ができるのでやめた）
     const soft = gaussianBlur(fill, w, h, Math.max(0.8, radius * 0.4));
     for (let i = 0; i < n; i++) fill[i] = clamp((soft[i] - 0.5) * 2.5 + 0.5, 0, 1);
   }
@@ -773,6 +805,21 @@ function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number
   //    細い線（口・まつ毛など）のまわりでこれをすると、近くの線どうしがくっついて 1 本にまとめられ、
   //    線が消えてしまうので、細い線は元の形のまま細くする
   const skel = mask.slice();
+  {
+    // 太い面（目の黒いところ、黒い髪など）は中心線ではなく、ふち（輪郭）をなぞる
+    const wmax = Math.max(halfWidth, 1.6 * (srcScale ?? 1) + 1);
+    const core = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (inside[i] > wmax) core[i] = 1;
+    // 細長い芯は「太い線」なので線のまま（口の上の太い線など）。丸っこい芯だけ面とみなす
+    dropThinComponents(core, w, h, SOLID_ELONG);
+    const dc = distanceTransform(core, w, h);
+    const solid = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (mask[i] && dc[i] <= wmax + 1) solid[i] = 1;
+    // 小さいもの（線の交わりで少し太くなったところ）は線として扱う
+    removeSmallComponents(solid, w, h, Math.round((wmax * SOLID_AREA) ** 2));
+    for (let i = 0; i < n; i++) if (solid[i] && inside[i] > 2) skel[i] = 0;
+    debugStages.sink?.('solid', solid.slice());
+  }
   // ごく小さなすき間（JPEG のノイズでできた穴など）はどこでも埋める
   {
     const holes = new Uint8Array(n);
@@ -793,6 +840,8 @@ function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number
     const near = halfWidth * 2 + 1.5;
     for (let i = 0; i < n; i++) if (distToThick[i] <= near) skel[i] = tidy[i];
   }
+  // 縁のギザギザ（JPEG や拡大のにじみ）を少しならしてから細くする
+  smoothMask(skel, w, h, Math.max(1, PRESMOOTH * (srcScale ?? 1)));
   // 線の太さの半分（ヒゲの長さの目安）
   const skelWhite = new Uint8Array(n);
   for (let i = 0; i < n; i++) skelWhite[i] = skel[i] ? 0 : 1;
@@ -820,15 +869,18 @@ function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number
   }
   strokes = closeGaps(strokes, w, h, (GAP_CLOSE * sizeScale) + radius);
 
-  // d. なめらかにして引き直す
-  const smoothR = Math.max(1, Math.round(2 * Math.sqrt(sizeScale) + radius * 0.3));
-  // 角（前髪の先など）は固定して、角と角の間だけをなめらかにする。角かどうかは、線の太さくらいの長さで向きの変わり方を見る
-  //（RDP 法で点を減らしてから曲線でつなぐ方式も試したが、円い輪郭が角ばり、正解の線からのずれも増えたので使わない）
+  // d. 点を減らしてカーブを整え、引き直す。角（前髪の先など）では曲線を区切って折れを残す。
+  //    角かどうかは、線の太さくらいの長さで向きの変わり方を見る。
+  //    （以前試した RDP 法＋曲線は円が角ばったが、ベジェ曲線を最小二乗であてはめ、ずれが大きいところだけ
+  //     分割する方式なら、円は円のまま頂点を大きく減らせる）
   const cornerArm = Math.max(6, radius * 2, 8 * sizeScale);
   strokes = strokes.map((s) => {
     const corners = findCorners(s.pts, CORNER_DEG, cornerArm);
     debugStages.corners?.(s.pts, corners);
-    return { ...s, pts: smoothKeepingCorners(s.pts, smoothR, corners, 2) };
+    const pre = smoothKeepingCorners(s.pts, 1, corners, 1);
+    const err = Math.max(1, CURVE_ERR * (srcScale ?? 1)) * lerp(1.6, 1, t);
+    const bs = fitBeziers(pre, err, corners, Math.max(3, radius * 1.5));
+    return { ...s, pts: sampleBeziers(bs, 1.5) };
   });
   const cov = new Float32Array(n);
   drawStrokes(cov, w, h, strokes, radius, radius * 5);
@@ -844,3 +896,254 @@ export const PRESETS: Record<string, LineArtParams & { label: string }> = {
   age5: { label: '5歳向け', thickness: 3, detail: 5 },
   age8: { label: '8歳向け', thickness: 2, detail: 7 },
 };
+
+/** 細長い（広がり² / 面積 が ratio を超える）かたまりを消す */
+function dropThinComponents(mask: Uint8Array, w: number, h: number, ratio: number) {
+  const seen = new Uint8Array(w * h);
+  const st: number[] = [];
+  const mem: number[] = [];
+  for (let s0 = 0; s0 < mask.length; s0++) {
+    if (!mask[s0] || seen[s0]) continue;
+    st.length = 0; mem.length = 0; st.push(s0); seen[s0] = 1;
+    let x0 = w, x1 = 0, y0 = h, y1 = 0;
+    while (st.length) {
+      const i = st.pop()!; mem.push(i);
+      const x = i % w, y = (i - x) / w;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (const j of [i - 1, i + 1, i - w, i + w]) if (j >= 0 && j < mask.length && mask[j] && !seen[j]) { seen[j] = 1; st.push(j); }
+    }
+    const ext = Math.hypot(x1 - x0 + 1, y1 - y0 + 1);
+    if ((ext * ext) / mem.length > ratio) for (const i of mem) mask[i] = 0;
+  }
+}
+
+/** 試作: 色の領域分け＋暗い線 */
+/** 同じ画像・同じ細かさなら、領域分けの結果を使い回す（太さを変えたときに速くするため） */
+const regionCache = new WeakMap<EdgeMaps, Map<number, Uint8Array>>();
+
+/**
+ * 色の領域分け方式。線画を「塗り分けの境目」として求める。
+ *   a. 暗い線（まわりより暗い細い線）を見つける
+ *   b. 画像を、色がほぼ同じひとまとまりの領域に分ける（SRM）。小さすぎる領域・線のふちのにじみはまとめ、
+ *      同じ色みで明るさだけ違う影・ハイライトも 1 つの領域にまとめる
+ *   c. 黒っぽくて細い領域や長い帯は「線」。目の黒いところのような太い黒い面は「面」として、そのふちを線にする
+ *   d. 線の画素をまわりの領域で埋めて、領域どうしの境目（＝線の中心）を求める
+ *   その後は strokeRender で 1 本ずつなぞり直す
+ */
+function regionRender(maps: EdgeMaps, params: LineArtParams): Uint8ClampedArray {
+  let byDetail = regionCache.get(maps);
+  if (!byDetail) regionCache.set(maps, (byDetail = new Map()));
+  let mask = byDetail.get(params.detail);
+  if (!mask) {
+    mask = regionMask(maps, params.detail);
+    // 覚えておくのは 2 つまで（アプリは今の細かさと、手直し用の細かさ 10 を使う）
+    if (byDetail.size >= 2) byDetail.delete(byDetail.keys().next().value!);
+    byDetail.set(params.detail, mask);
+  }
+  return strokeRender(mask, maps.width, maps.height, maps.lineRadius, params, maps.sourceScale ?? 1);
+}
+
+function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
+  const params = { detail };
+  const { width: w, height: h, line } = maps;
+  const n = w * h;
+  const th = thresholdsFor(params.detail);
+  const t = clamp((params.detail - 1) / 9, 0, 1);
+  const src = maps.sourceScale ?? 1;
+  const sizeScale = Math.max(w, h) / 1600;
+  // a. 暗い線。はっきりした線から、つながっている薄めの線までたどる（ヒステリシス）
+  const ink = new Uint8Array(n);
+  const weak = new Uint8Array(n);
+  const stack: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (line[i] > th.lineThreshold) { ink[i] = 1; stack.push(i); } else if (line[i] > th.lineThreshold * WEAK_RATIO) weak[i] = 1;
+  }
+  while (stack.length) {
+    const i = stack.pop()!;
+    const x = i % w, y = (i - x) / w;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+      const j = yy * w + xx;
+      if (weak[j] && !ink[j]) { ink[j] = 1; stack.push(j); }
+    }
+  }
+  removeSmallComponents(ink, w, h, Math.max(2, Math.round(th.minArea * sizeScale ** 2)));
+  rescueFaintStrokes(ink, maps, th.lineThreshold);
+  // b. 色の領域分け
+  let seg = srm(maps.rgb!, w, h, lerp(REGION.Q[0], REGION.Q[1], t));
+  seg = mergeSmall(seg, maps.rgb!, w, h, lerp(REGION.minArea[0], REGION.minArea[1], t) * src * src);
+
+  // 境目のガタつき（階段状・1 画素のでっぱり）を、まわりの多数決でならす
+  for (let it = 0; it < REGION.modePasses; it++) modeFilter(seg.label, w, h, Math.max(1, Math.round(src * 0.5)));
+  dissolveSlivers(seg, w, h, Math.max(1.5, REGION.sliverHalf * src), REGION.darkGray, ink);
+  {
+    // 細い領域（線）は影とまとめない
+    const thinR = thinRegions(seg, w, h, Math.max(3, 2.2 * src), ink);
+    seg = mergeShading(seg, w, h, lerp(REGION.shadeHue[0], REGION.shadeHue[1], t), lerp(REGION.shadeDE[0], REGION.shadeDE[1], t), 25, thinR);
+  }
+  // c. 暗くて細い領域は「線」（輪郭線そのもの）。太い暗い領域（目の黒いところ）は面として扱う
+  const R = seg.count;
+  const dark = new Uint8Array(R);
+  for (let r = 0; r < R; r++) {
+    const g = 0.299 * seg.mean[r * 3] + 0.587 * seg.mean[r * 3 + 1] + 0.114 * seg.mean[r * 3 + 2];
+    if (g < REGION.darkGray) dark[r] = 1;
+  }
+  const edgeL = new Uint8Array(n);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, l = seg.label[i];
+    if ((x + 1 < w && seg.label[i + 1] !== l) || (x > 0 && seg.label[i - 1] !== l) || (y + 1 < h && seg.label[i + w] !== l) || (y > 0 && seg.label[i - w] !== l)) edgeL[i] = 1;
+  }
+  const inside = distanceTransform(edgeL, w, h);
+  const wmax = Math.max(3, 2.2 * src);
+  // 領域ごとの最大の太さ
+  const maxIn = new Float32Array(R);
+  const sumIn = new Float64Array(R);
+  for (let i = 0; i < n; i++) { const r = seg.label[i]; sumIn[r] += inside[i]; if (inside[i] > maxIn[r]) maxIn[r] = inside[i]; }
+  // 暗い線（top-hat）に入っている画素の割合
+  const inkCnt = new Int32Array(R);
+  for (let i = 0; i < n; i++) if (ink[i]) inkCnt[seg.label[i]]++;
+  // 線とみなす領域: 黒っぽくて細いもの、または長い帯（太い輪郭線のつながり）。暗い線の検出が大半を占める細い領域も線
+  const inkRegion = new Uint8Array(R);
+  for (let r = 0; r < R; r++) {
+    // 帯の太さの目安（一様な帯なら、縁からの距離の平均は太さの 1/4）。面積 ÷ 太さ² が大きいほど長い帯
+    const thick = Math.max(1, 4 * sumIn[r] / Math.max(1, seg.size[r]));
+    const longish = seg.size[r] / (thick * thick) >= REGION.longRatio;
+    if (dark[r] && (maxIn[r] <= wmax || (longish && thick / 2 <= wmax * REGION.longThickK))) inkRegion[r] = 1;
+    else if (inkCnt[r] > seg.size[r] * 0.5 && (maxIn[r] <= wmax || longish)) inkRegion[r] = 1;
+  }
+  for (let i = 0; i < n; i++) {
+    const r = seg.label[i];
+    if (inkRegion[r]) ink[i] = 1;
+    else if (dark[r]) ink[i] = 0; // 太い暗い面の中は線にしない（ふちを境目として描く）
+  }
+  // d. 線（ink）の画素を、まわりの領域から同時に広げて埋める。すると線の真ん中で領域どうしが出会い、
+  //    境目が線の中心に来る（線のふちに沿った二重線が出ない）。線そのものも残すので、端が
+  //    同じ領域の中で終わる線（まゆ・口など）もそのまま残る
+  const lab = seg.label;
+  for (let i = 0; i < n; i++) if (ink[i]) lab[i] = -1;
+  let front: number[] = [];
+  for (let i = 0; i < n; i++) if (lab[i] >= 0) {
+    const x = i % w;
+    if ((x + 1 < w && lab[i + 1] < 0) || (x > 0 && lab[i - 1] < 0) || (i + w < n && lab[i + w] < 0) || (i - w >= 0 && lab[i - w] < 0)) front.push(i);
+  }
+  while (front.length) {
+    const next: number[] = [];
+    const claims: [number, number][] = [];
+    for (const i of front) {
+      const x = i % w;
+      for (const j of [x + 1 < w ? i + 1 : -1, x > 0 ? i - 1 : -1, i + w < n ? i + w : -1, i - w >= 0 ? i - w : -1]) if (j >= 0 && lab[j] < 0) claims.push([j, lab[i]]);
+    }
+    for (const [j, l] of claims) if (lab[j] < 0) { lab[j] = l; next.push(j); }
+    front = next;
+  }
+  const mask = ink.slice();
+  for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) {
+    const i = y * w + x;
+    if (lab[i] !== lab[i + 1] || lab[i] !== lab[i + w]) mask[i] = 1;
+  }
+  for (let x = 0; x < w; x++) for (const y of [0, 1, h - 2, h - 1]) mask[y * w + x] = 0;
+  for (let y = 0; y < h; y++) for (const x of [0, 1, w - 2, w - 1]) mask[y * w + x] = 0;
+  debugStages.sink?.('binary', mask.slice());
+  removeSmallComponents(mask, w, h, Math.max(2, Math.round(th.minArea * sizeScale ** 2 * 0.5)));
+  debugStages.sink?.('cleaned', mask.slice());
+  return mask;
+}
+
+/** ラベルの多数決フィルタ（半径 r の正方形） */
+function modeFilter(label: Int32Array, w: number, h: number, r: number) {
+  const src = label.slice();
+  const counts = new Map<number, number>();
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    const me = src[i];
+    // 周りがすべて同じなら飛ばす（速さのため）
+    let uniform = true;
+    if (x >= r && y >= r && x + r < w && y + r < h) {
+      if (src[i - r] !== me || src[i + r] !== me || src[i - r * w] !== me || src[i + r * w] !== me || src[i - r * w - r] !== me || src[i + r * w + r] !== me || src[i - r * w + r] !== me || src[i + r * w - r] !== me) uniform = false;
+    } else uniform = false;
+    if (uniform) continue;
+    counts.clear();
+    let best = me, bc = 0;
+    for (let dy = -r; dy <= r; dy++) {
+      const yy = y + dy; if (yy < 0 || yy >= h) continue;
+      for (let dx = -r; dx <= r; dx++) {
+        const xx = x + dx; if (xx < 0 || xx >= w) continue;
+        const l = src[yy * w + xx];
+        const c = (counts.get(l) ?? 0) + 1;
+        counts.set(l, c);
+        if (c > bc || (c === bc && l === me)) { bc = c; best = l; }
+      }
+    }
+    label[i] = best;
+  }
+}
+
+/** 細い帯のような領域（線のふちのにじみ等）を、色のいちばん近い隣の領域に吸収させる。暗いもの（線）は残す */
+function dissolveSlivers(seg: Seg, w: number, h: number, maxHalf: number, inkL: number, ink: Uint8Array) {
+  const n = w * h, lab = seg.label;
+  const edge = new Uint8Array(n);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, l = lab[i];
+    if ((x + 1 < w && lab[i + 1] !== l) || (x > 0 && lab[i - 1] !== l) || (y + 1 < h && lab[i + w] !== l) || (y > 0 && lab[i - w] !== l)) edge[i] = 1;
+  }
+  const d = distanceTransform(edge, w, h);
+  const R = seg.count;
+  const maxIn = new Float32Array(R);
+  for (let i = 0; i < n; i++) if (d[i] > maxIn[lab[i]]) maxIn[lab[i]] = d[i];
+  const sliver = new Uint8Array(R);
+  for (let r = 0; r < R; r++) {
+    const g = 0.299 * seg.mean[r * 3] + 0.587 * seg.mean[r * 3 + 1] + 0.114 * seg.mean[r * 3 + 2];
+    if (maxIn[r] <= maxHalf && g >= inkL) sliver[r] = 1;
+  }
+  // 暗い線（top-hat）が大半を占める領域は線そのものなので残す
+  const ic = new Int32Array(R);
+  for (let i = 0; i < n; i++) if (ink[i]) ic[lab[i]]++;
+  for (let r = 0; r < R; r++) if (ic[r] > seg.size[r] * 0.5) sliver[r] = 0;
+  // 細い領域の画素を、隣の太い領域へ少しずつ広げて置きかえる（色の近いほうを優先）
+  const dist2 = (a: number, b: number) => { let s = 0; for (let c = 0; c < 3; c++) { const t = seg.mean[a * 3 + c] - seg.mean[b * 3 + c]; s += t * t; } return s; };
+  for (let it = 0; it < Math.ceil(maxHalf * 2) + 2; it++) {
+    let changed = false;
+    const cur = lab.slice();
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x, l = cur[i];
+      if (!sliver[l]) continue;
+      let best = -1, bd = Infinity;
+      for (const j of [x + 1 < w ? i + 1 : -1, x > 0 ? i - 1 : -1, y + 1 < h ? i + w : -1, y > 0 ? i - w : -1]) {
+        if (j < 0) continue;
+        const m = cur[j];
+        if (m === l || sliver[m]) continue;
+        const dd = dist2(l, m);
+        if (dd < bd) { bd = dd; best = m; }
+      }
+      if (best >= 0) { lab[i] = best; changed = true; }
+    }
+    if (!changed) break;
+  }
+}
+
+/** 最大の太さ（半分）が maxHalf 以下の領域 */
+function thinRegions(seg: Seg, w: number, h: number, maxHalf: number, ink: Uint8Array): Uint8Array {
+  const n = w * h, lab = seg.label;
+  const edge = new Uint8Array(n);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, l = lab[i];
+    if ((x + 1 < w && lab[i + 1] !== l) || (x > 0 && lab[i - 1] !== l) || (y + 1 < h && lab[i + w] !== l) || (y > 0 && lab[i - w] !== l)) edge[i] = 1;
+  }
+  const d = distanceTransform(edge, w, h);
+  const maxIn = new Float32Array(seg.count);
+  const sizes = new Int32Array(seg.count);
+  const ic = new Int32Array(seg.count);
+  for (let i = 0; i < n; i++) { sizes[lab[i]]++; if (ink[i]) ic[lab[i]]++; if (d[i] > maxIn[lab[i]]) maxIn[lab[i]] = d[i]; }
+  const out = new Uint8Array(seg.count);
+  for (let r = 0; r < seg.count; r++) {
+    const thick = Math.max(1, 2 * maxIn[r]);
+    let sz = 0;
+    sz = sizes[r];
+    const g = 0.299 * seg.mean[r * 3] + 0.587 * seg.mean[r * 3 + 1] + 0.114 * seg.mean[r * 3 + 2];
+    // 線らしい（暗い、または暗い線の検出に入っている）ものだけ。明るい細い帯（背景のもよう等）はまとめてよい
+    if (g >= REGION.darkGray && ic[r] <= sz * 0.5) continue;
+    if (maxIn[r] <= maxHalf || (sz / (thick * thick) >= REGION.longRatio && maxIn[r] <= maxHalf * REGION.longThickK)) out[r] = 1;
+  }
+  return out;
+}
