@@ -16,6 +16,9 @@ export interface Stroke {
   freeEnd: boolean;
 }
 
+/** 線の端を細くするときの、いちばん細いところの太さ（ふつうの太さに対する割合） */
+const TAPER_MIN = 0.6;
+
 const OFFS8 = (w: number) => [-w - 1, -w, -w + 1, 1, w + 1, w, w - 1, -1];
 
 /**
@@ -266,7 +269,7 @@ export function smoothStroke(pts: Pt[], radius: number, passes = 2): Pt[] {
  * taper: 線の端（どこにもつながらない端）を細くする長さ（px）。0 で同じ太さのまま。
  */
 export function drawStrokes(coverage: Float32Array, w: number, h: number, strokes: Stroke[], radius: number, taper: number): void {
-  const minR = Math.max(0.6, radius * 0.45);
+  const minR = Math.max(0.6, radius * TAPER_MIN);
   for (const s of strokes) {
     const pts = s.pts;
     if (pts.length === 0) continue;
@@ -274,7 +277,8 @@ export function drawStrokes(coverage: Float32Array, w: number, h: number, stroke
     const acc = [0];
     for (let k = 1; k < pts.length; k++) acc.push(acc[k - 1] + Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]));
     const total = acc[acc.length - 1];
-    const tp = Math.min(taper, total * 0.35);
+    // 短い線（口・まつ毛など）は細くすると点のようになって見えなくなるので、細くしない
+    const tp = total < radius * 8 ? 0 : Math.min(taper, total * 0.3);
     const rAt = (k: number) => {
       let r = radius;
       if (tp > 0) {
@@ -313,6 +317,38 @@ function capsule(cov: Float32Array, w: number, h: number, a: Pt, b: Pt, r0: numb
       const i = y * w + x;
       const v = ink >= 1 ? 1 : ink;
       if (v > cov[i]) cov[i] = v;
+    }
+  }
+}
+
+/**
+ * 細線化すると線の端が「線の太さの半分」ほど短くなる。どこにもつながらない端を、
+ * 線の向きのまま元の線（mask）の外に出るところまで伸ばして、元の長さに戻す。
+ */
+export function extendFreeEnds(strokes: Stroke[], mask: Uint8Array, w: number, h: number, maxExt: number): void {
+  for (const s of strokes) {
+    for (const atStart of [true, false]) {
+      if (atStart ? !s.freeStart : !s.freeEnd) continue;
+      const pts = s.pts;
+      if (pts.length < 3) continue;
+      const end = atStart ? pts[0] : pts[pts.length - 1];
+      const back = atStart ? pts[Math.min(pts.length - 1, 6)] : pts[Math.max(0, pts.length - 7)];
+      let dx = end[0] - back[0];
+      let dy = end[1] - back[1];
+      const dl = Math.hypot(dx, dy);
+      if (dl < 1) continue;
+      dx /= dl;
+      dy /= dl;
+      const add: Pt[] = [];
+      for (let k = 1; k <= maxExt; k++) {
+        const x = Math.round(end[0] + dx * k);
+        const y = Math.round(end[1] + dy * k);
+        if (x < 0 || y < 0 || x >= w || y >= h || !mask[y * w + x]) break;
+        add.push([x, y]);
+      }
+      if (!add.length) continue;
+      if (atStart) s.pts = add.reverse().concat(pts);
+      else s.pts = pts.concat(add);
     }
   }
 }

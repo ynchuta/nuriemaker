@@ -13,7 +13,7 @@
 //      瞳のような丸い塊や、目・口などの小さな部品は元の形のまま塗り足す（src/strokes.ts）
 //   6. （中心線モードでないとき）見つけた線をそのまま太らせる（「線の太さ」）
 
-import { closeGaps, drawStrokes, dropShortGroups, removeStaircase, smoothStroke, traceSkeleton } from './strokes';
+import { closeGaps, drawStrokes, dropShortGroups, extendFreeEnds, removeStaircase, smoothStroke, traceSkeleton } from './strokes';
 
 export interface LineArtParams {
   /** 線の太さ 1〜10 */
@@ -54,6 +54,8 @@ const STROKE_EXTRA_RADIUS = 1.8;
 const FILL_CORE_RATIO = 1.4;
 /** なぞり直し: 縦横ともこれより小さい塊（長辺 1600px 換算）は元の形のまま塗る */
 const SMALL_PART = 40;
+/** なぞり直し: どこでも埋める、ごく小さなすき間の面積（長辺 1600px 換算） */
+const TINY_HOLE_AREA = 20;
 
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
@@ -412,9 +414,16 @@ export function smoothMask(mask: Uint8Array, w: number, h: number, sigma: number
 
 /**
  * 1px の中心線から、分かれ道から伸びた maxLen px 未満の短い枝を取り除く（mask を直接書き換える）。
+ * limitAt を渡すと、たどり着いた分かれ道ごとに上限を変えられる（maxLen より短くするだけ）。
  * 分かれ道につながっていない線（1 本だけの線）は残す。
  */
-export function pruneSpurs(mask: Uint8Array, w: number, h: number, maxLen: number): void {
+export function pruneSpurs(
+  mask: Uint8Array,
+  w: number,
+  h: number,
+  maxLen: number,
+  limitAt?: (junction: number) => number,
+): void {
   const offsets = [-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1];
   const neighbors = (i: number, out: number[]) => {
     out.length = 0;
@@ -456,7 +465,8 @@ export function pruneSpurs(mask: Uint8Array, w: number, h: number, maxLen: numbe
       onPath[cur] = 1;
     }
     for (const i of path) onPath[i] = 0;
-    if (reachedJunction && path.length < maxLen) for (const i of path) mask[i] = 0;
+    const limit = limitAt ? Math.min(maxLen, limitAt(cur)) : maxLen;
+    if (reachedJunction && path.length < limit) for (const i of path) mask[i] = 0;
   }
 }
 
@@ -529,6 +539,11 @@ export function renderLineArt(maps: EdgeMaps, params: LineArtParams): Uint8Clamp
   return out;
 }
 
+function anyBase(m: Uint8Array): boolean {
+  for (let i = 0; i < m.length; i++) if (m[i]) return true;
+  return false;
+}
+
 function writeGray(out: Uint8ClampedArray, i: number, ink: number) {
   const v = Math.round(255 * (1 - ink));
   out[i * 4] = v;
@@ -576,25 +591,52 @@ function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number
     // 芯を元の太さまで戻す（芯は縁から fillT 以上内側なので、その分広げる）
     const distToCore = distanceTransform(core, w, h);
     const reach = fillT + 1.5;
+    // （core が空のときは距離がとても大きくなるので、塗りは増えない）
     for (let i = 0; i < n; i++) if (mask[i] && distToCore[i] <= reach) fill[i] = 1;
     const soft = gaussianBlur(fill, w, h, Math.max(0.8, radius * 0.4));
     for (let i = 0; i < n; i++) fill[i] = clamp((soft[i] - 0.5) * 2.5 + 0.5, 0, 1);
   }
 
-  // b. 中心線（すき間を埋めて縁をならした写しから作る。小さな輪っかやヒゲを防ぐ）
+  // b. 中心線。太い線のまわりだけ、すき間を埋めて縁をならしてから細くする（小さな輪っかやヒゲを防ぐ）。
+  //    細い線（口・まつ毛など）のまわりでこれをすると、近くの線どうしがくっついて 1 本にまとめられ、
+  //    線が消えてしまうので、細い線は元の形のまま細くする
   const skel = mask.slice();
-  const holes = new Uint8Array(n);
-  for (let i = 0; i < n; i++) holes[i] = skel[i] ? 0 : 1;
-  const before = holes.slice();
-  removeSmallComponents(holes, w, h, Math.round(Math.max(20, (lineRadius * 1.2) ** 2)));
-  for (let i = 0; i < n; i++) if (before[i] && !holes[i]) skel[i] = 1;
-  smoothMask(skel, w, h, Math.max(1, lineRadius * 0.3));
+  // ごく小さなすき間（JPEG のノイズでできた穴など）はどこでも埋める
+  {
+    const holes = new Uint8Array(n);
+    for (let i = 0; i < n; i++) holes[i] = skel[i] ? 0 : 1;
+    const before = holes.slice();
+    removeSmallComponents(holes, w, h, Math.round(TINY_HOLE_AREA * sizeScale * sizeScale));
+    for (let i = 0; i < n; i++) if (before[i] && !holes[i]) skel[i] = 1;
+  }
+  if (anyBase(elongated)) {
+    const tidy = skel.slice();
+    const holes = new Uint8Array(n);
+    for (let i = 0; i < n; i++) holes[i] = tidy[i] ? 0 : 1;
+    const before = holes.slice();
+    removeSmallComponents(holes, w, h, Math.round(Math.max(20, (lineRadius * 1.2) ** 2)));
+    for (let i = 0; i < n; i++) if (before[i] && !holes[i]) tidy[i] = 1;
+    smoothMask(tidy, w, h, Math.max(1, lineRadius * 0.3));
+    const distToThick = distanceTransform(elongated, w, h);
+    const near = halfWidth * 2 + 1.5;
+    for (let i = 0; i < n; i++) if (distToThick[i] <= near) skel[i] = tidy[i];
+  }
+  // 線の太さの半分（ヒゲの長さの目安）
+  const skelWhite = new Uint8Array(n);
+  for (let i = 0; i < n; i++) skelWhite[i] = skel[i] ? 0 : 1;
+  const halfAt = distanceTransform(skelWhite, w, h);
+  const srcMask = skel.slice();
   thin(skel, w, h);
-  const spur = Math.round(clamp(lineRadius * 3, 8, 45));
-  pruneSpurs(skel, w, h, spur);
-  pruneSpurs(skel, w, h, spur);
+  // 細線化でできるヒゲ（分かれ道から出る短い枝）を消す。ヒゲの長さは線の太さくらいなので、
+  // 分かれ道での線の太さに合わせて長さの上限を決める（細い線の短い枝＝口の端やまつ毛は残す）
+  const spurCap = Math.round(clamp(lineRadius * 3, 8, 45));
+  const lim = (j: number) => halfAt[j] * 2 + 3;
+  pruneSpurs(skel, w, h, spurCap, lim);
+  pruneSpurs(skel, w, h, spurCap, lim);
   removeStaircase(skel, w, h);
   let strokes = traceSkeleton(skel, w, h);
+  // 細線化で短くなった線の端を、元の線の長さまで戻す
+  extendFreeEnds(strokes, srcMask, w, h, Math.ceil(halfWidth * 2));
 
   // c. 短いゴミを捨て、途切れをつなぐ
   strokes = dropShortGroups(strokes, lerp(STROKE_MIN_LEN[0], STROKE_MIN_LEN[1], t) * sizeScale);
