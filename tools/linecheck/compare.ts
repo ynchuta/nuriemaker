@@ -74,8 +74,15 @@ async function loadVersions(): Promise<{ label: string; ref: string; mod: LineAr
       console.warn(`※ ${baseRef} の src/lineart.ts が読めないので、変更前の比較はしません`);
     }
     if (code !== null) {
-      mkdirSync(TMP, { recursive: true });
-      const file = join(TMP, 'lineart.before.ts');
+      // lineart.ts が同じフォルダのほかのファイル（strokes.ts など）を読み込むので、src/ の .ts をまとめて取り出す
+      const dir = join(TMP, 'before');
+      rmSync(dir, { recursive: true, force: true });
+      mkdirSync(dir, { recursive: true });
+      for (const name of git(['ls-tree', '--name-only', baseRef, 'src/']).split('\n').map((l) => l.trim())) {
+        if (!name.endsWith('.ts') || name.endsWith('.test.ts')) continue;
+        writeFileSync(join(dir, name.slice('src/'.length)), git(['show', `${baseRef}:${name}`]));
+      }
+      const file = join(dir, 'lineart.ts');
       writeFileSync(file, code);
       const before = (await import(/* @vite-ignore */ file)) as LineArt;
       const sha = git(['rev-parse', '--short', baseRef]).trim();
@@ -85,7 +92,7 @@ async function loadVersions(): Promise<{ label: string; ref: string; mod: LineAr
   let head = '作業中';
   try {
     head = git(['rev-parse', '--short', 'HEAD']).trim();
-    if (git(['status', '--porcelain', 'src/lineart.ts']).trim()) head += ' + 未コミットの変更';
+    if (git(['status', '--porcelain', 'src']).trim()) head += ' + 未コミットの変更';
   } catch {
     /* git がなくても動かす */
   }

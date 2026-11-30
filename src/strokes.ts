@@ -16,6 +16,9 @@ export interface Stroke {
   freeEnd: boolean;
 }
 
+/** 線の端を細くするときの、いちばん細いところの太さ（ふつうの太さに対する割合） */
+const TAPER_MIN = 0.6;
+
 const OFFS8 = (w: number) => [-w - 1, -w, -w + 1, 1, w + 1, w, w - 1, -1];
 
 /**
@@ -266,7 +269,7 @@ export function smoothStroke(pts: Pt[], radius: number, passes = 2): Pt[] {
  * taper: 線の端（どこにもつながらない端）を細くする長さ（px）。0 で同じ太さのまま。
  */
 export function drawStrokes(coverage: Float32Array, w: number, h: number, strokes: Stroke[], radius: number, taper: number): void {
-  const minR = Math.max(0.6, radius * 0.45);
+  const minR = Math.max(0.6, radius * TAPER_MIN);
   for (const s of strokes) {
     const pts = s.pts;
     if (pts.length === 0) continue;
@@ -274,7 +277,8 @@ export function drawStrokes(coverage: Float32Array, w: number, h: number, stroke
     const acc = [0];
     for (let k = 1; k < pts.length; k++) acc.push(acc[k - 1] + Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]));
     const total = acc[acc.length - 1];
-    const tp = Math.min(taper, total * 0.35);
+    // 短い線（口・まつ毛など）は細くすると点のようになって見えなくなるので、細くしない
+    const tp = total < radius * 8 ? 0 : Math.min(taper, total * 0.3);
     const rAt = (k: number) => {
       let r = radius;
       if (tp > 0) {
@@ -315,4 +319,90 @@ function capsule(cov: Float32Array, w: number, h: number, a: Pt, b: Pt, r0: numb
       if (v > cov[i]) cov[i] = v;
     }
   }
+}
+
+/**
+ * 細線化すると線の端が「線の太さの半分」ほど短くなる。どこにもつながらない端を、
+ * 線の向きのまま元の線（mask）の外に出るところまで伸ばして、元の長さに戻す。
+ */
+export function extendFreeEnds(strokes: Stroke[], mask: Uint8Array, w: number, h: number, maxExt: number): void {
+  for (const s of strokes) {
+    for (const atStart of [true, false]) {
+      if (atStart ? !s.freeStart : !s.freeEnd) continue;
+      const pts = s.pts;
+      if (pts.length < 3) continue;
+      const end = atStart ? pts[0] : pts[pts.length - 1];
+      const back = atStart ? pts[Math.min(pts.length - 1, 6)] : pts[Math.max(0, pts.length - 7)];
+      let dx = end[0] - back[0];
+      let dy = end[1] - back[1];
+      const dl = Math.hypot(dx, dy);
+      if (dl < 1) continue;
+      dx /= dl;
+      dy /= dl;
+      const add: Pt[] = [];
+      for (let k = 1; k <= maxExt; k++) {
+        const x = Math.round(end[0] + dx * k);
+        const y = Math.round(end[1] + dy * k);
+        if (x < 0 || y < 0 || x >= w || y >= h || !mask[y * w + x]) break;
+        add.push([x, y]);
+      }
+      if (!add.length) continue;
+      if (atStart) s.pts = add.reverse().concat(pts);
+      else s.pts = pts.concat(add);
+    }
+  }
+}
+
+/**
+ * 鋭い角（前髪の先など）の点の番号を探す。各点で「arm px 手前から来る向き」と「arm px 先へ行く向き」を比べ、
+ * cornerDeg 度以上曲がっていて、前後 arm px の中でいちばん大きく曲がっている点を角とする。
+ * 円のようにゆるやかに曲がる線は、arm の長さでは少ししか曲がらないので角にならない。
+ */
+export function findCorners(pts: Pt[], cornerDeg: number, arm: number): number[] {
+  const n = pts.length;
+  if (n < 5) return [];
+  const acc = [0];
+  for (let k = 1; k < n; k++) acc.push(acc[k - 1] + Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]));
+  const turn = new Float32Array(n);
+  let lo = 0, hi = 0;
+  for (let k = 0; k < n; k++) {
+    while (acc[k] - acc[lo] > arm) lo++;
+    if (hi < k) hi = k;
+    while (hi < n - 1 && acc[hi] - acc[k] < arm) hi++;
+    // 両側に arm の長さがとれないところ（線の端の近く）は角にしない
+    if (acc[k] - acc[0] < arm * 0.9 || acc[n - 1] - acc[k] < arm * 0.9) continue;
+    const a = lo > 0 ? lo - 1 : lo;
+    const ux = pts[k][0] - pts[a][0], uy = pts[k][1] - pts[a][1];
+    const vx = pts[hi][0] - pts[k][0], vy = pts[hi][1] - pts[k][1];
+    const lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy);
+    if (lu === 0 || lv === 0) continue;
+    turn[k] = (Math.acos(clamp1((ux * vx + uy * vy) / (lu * lv))) * 180) / Math.PI;
+  }
+  const corners: number[] = [];
+  for (let k = 0; k < n; k++) {
+    if (turn[k] < cornerDeg) continue;
+    let isMax = true;
+    for (let j = k - 1; j >= 0 && acc[k] - acc[j] <= arm; j--) if (turn[j] > turn[k]) { isMax = false; break; }
+    for (let j = k + 1; isMax && j < n && acc[j] - acc[k] <= arm; j++) if (turn[j] >= turn[k]) { isMax = false; break; }
+    if (isMax) corners.push(k);
+  }
+  return corners;
+}
+
+const clamp1 = (v: number) => (v < -1 ? -1 : v > 1 ? 1 : v);
+
+/** 点の列を角の点で区切った区間ごとになめらかにする（角と両端は動かさない） */
+export function smoothKeepingCorners(pts: Pt[], radius: number, corners: number[], passes = 2): Pt[] {
+  const closed = pts.length > 3 && pts[0][0] === pts[pts.length - 1][0] && pts[0][1] === pts[pts.length - 1][1];
+  if (!corners.length) return smoothStroke(pts, radius, passes);
+  const cuts = [0, ...corners.filter((c) => c > 0 && c < pts.length - 1), pts.length - 1];
+  const out: Pt[] = [];
+  for (let k = 0; k < cuts.length - 1; k++) {
+    // 閉じた線を区切った区間は、端を固定した開いた線として扱う（つなぎ目＝角はそのまま）
+    const seg = smoothStroke(pts.slice(cuts[k], cuts[k + 1] + 1), radius, passes);
+    if (k > 0) seg.shift();
+    out.push(...seg);
+  }
+  if (closed) out[out.length - 1] = out[0];
+  return out;
 }

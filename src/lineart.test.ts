@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { closeGaps, removeStaircase, traceSkeleton, type Stroke } from './strokes';
-import { computeEdgeMaps, distanceTransform, removeSmallComponents, renderLineArt, thin } from './lineart';
+import { closeGaps, extendFreeEnds, removeStaircase, traceSkeleton, type Stroke } from './strokes';
+import { computeEdgeMaps, distanceTransform, pruneSpurs, removeSmallComponents, renderLineArt, thin } from './lineart';
 
 function makeImage(w: number, h: number, paint: (x: number, y: number) => [number, number, number]) {
   const px = new Uint8ClampedArray(w * h * 4);
@@ -144,5 +144,42 @@ describe('lineart', () => {
     expect(out[2].pts[1][0]).toBe(38);
     // 遠すぎる線にはつながない
     expect(closeGaps([line(5, 30, 30, true), b], w, h, 5)).toHaveLength(2);
+  });
+
+  it('細い線の短い枝（口の端など）はヒゲとして消さない', () => {
+    const w = 60, h = 40;
+    const m = new Uint8Array(w * h);
+    for (let x = 5; x < 55; x++) m[20 * w + x] = 1; // 横線
+    for (let y = 8; y < 20; y++) m[y * w + 30] = 1; // 12px の枝
+    pruneSpurs(m, w, h, 30, () => 1 * 2 + 3); // 線の太さの半分が 1px のところ
+    expect(m[10 * w + 30]).toBe(1);
+    pruneSpurs(m, w, h, 30); // 上限だけだと消える（今までの動き）
+    expect(m[10 * w + 30]).toBe(0);
+  });
+
+  it('細線化で短くなった線の端を、元の線の長さまで伸ばす', () => {
+    const w = 40, h = 20;
+    const mask = new Uint8Array(w * h);
+    for (let y = 8; y <= 12; y++) for (let x = 5; x <= 34; x++) mask[y * w + x] = 1;
+    const pts: [number, number][] = [];
+    for (let x = 8; x <= 31; x++) pts.push([x, 10]);
+    const s: Stroke = { pts, freeStart: true, freeEnd: true };
+    extendFreeEnds([s], mask, w, h, 10);
+    expect(s.pts[0][0]).toBe(5);
+    expect(s.pts[s.pts.length - 1][0]).toBe(34);
+  });
+
+  it('口のような短い線が、すぐそばの輪郭線とくっついて消えない', () => {
+    const w = 400, h = 300;
+    // 顔の輪郭（太め）と、その内側すぐ近くの短い口の線
+    const img = makeImage(w, h, (x, y) => {
+      if (y >= 200 && y < 205 && x > 60 && x < 340) return [0, 0, 0];
+      if (y >= 190 && y < 192 && x > 185 && x < 215) return [0, 0, 0];
+      return [255, 255, 255];
+    });
+    const out = renderLineArt(computeEdgeMaps(img, w, h, 2), { thickness: 2, detail: 7 });
+    let mouth = false;
+    for (let y = 186; y <= 192; y++) if (isBlack(out, w, 190, y) || isBlack(out, w, 210, y)) mouth = true;
+    expect(mouth).toBe(true);
   });
 });
