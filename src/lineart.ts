@@ -14,7 +14,7 @@
 //   6. （中心線モードでないとき）見つけた線をそのまま太らせる（「線の太さ」）
 
 import { srm, mergeSmall, mergeShading, type Seg } from './segment';
-import { fitBeziers, sampleBeziers, closeGaps, drawStrokes, dropShortGroups, extendFreeEnds, findCorners, removeStaircase, smoothKeepingCorners, traceSkeleton } from './strokes';
+import { fitBeziers, sampleBeziers, closeGaps, drawStyledStrokes, styleStrokes, applyCrayonGrain, type LineTouch, type StyledStroke, dropShortGroups, extendFreeEnds, findCorners, removeStaircase, smoothKeepingCorners, traceSkeleton } from './strokes';
 
 export interface LineArtParams {
   /** 線の太さ 1〜10 */
@@ -26,6 +26,18 @@ export interface LineArtParams {
    * false のときは見つけた線をそのまま太らせる。
    */
   centerLine?: boolean;
+  /** 線のタッチ（初期値 clean = すっきり）。なぞり直すときだけ効く */
+  touch?: LineTouch;
+}
+
+/** SVG 保存用の、線の形そのもの（なぞり直したときだけ作られる） */
+export interface LineVector {
+  width: number;
+  height: number;
+  touch: LineTouch;
+  strokes: StyledStroke[];
+  /** 小さな部品など、線ではなく塗りで描いた所（0〜1）。なければ null */
+  fill: Float32Array | null;
 }
 
 /** 画像から一度だけ計算しておけば、スライダー操作のたびに使い回せる中間データ */
@@ -556,16 +568,16 @@ export function pruneSpurs(
 /**
  * 中間データとパラメータから線画を作る。戻り値は RGBA（白地に黒線、縁は少しなめらか）。
  */
-export function renderLineArt(maps: EdgeMaps, params: LineArtParams): Uint8ClampedArray {
+export function renderLineArt(maps: EdgeMaps, params: LineArtParams, vector?: { out?: LineVector }): Uint8ClampedArray {
   const { width: w, height: h, lineRadius } = maps;
   const n = w * h;
   const centerLine = params.centerLine ?? true;
   // 中心線モード: 色の領域分けで線を求め、1 本 1 本のストロークとしてなぞり直す（regionRender）
-  if (maps.rgb && centerLine) return regionRender(maps, params);
+  if (maps.rgb && centerLine) return regionRender(maps, params, vector);
   const mask = detectLineMask(maps, params.detail);
 
   // 5. 中心線モード（色の情報がないとき）: 見つけた線をそのままなぞり直す
-  if (centerLine) return strokeRender(mask, w, h, lineRadius, params, maps.sourceScale);
+  if (centerLine) return strokeRender(mask, w, h, lineRadius, params, maps.sourceScale, vector);
 
   // 6. 線を太らせる。距離変換を使うと丸いペンでなぞったような太り方になる
   const radius = radiusFor(params.thickness, w, h);
@@ -810,7 +822,7 @@ function writeGray(out: Uint8ClampedArray, i: number, ink: number) {
  *   d. 中心線に沿って拾った点を、ずれが小さい範囲で少ない頂点のベジェ曲線にまとめ（点を減らしてカーブを整える）、
  *      同じ太さの丸ペンで引き直す（つながっていない端は少し細く）
  */
-function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number, params: LineArtParams, srcScale?: number): Uint8ClampedArray {
+function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number, params: LineArtParams, srcScale?: number, vector?: { out?: LineVector }): Uint8ClampedArray {
   const n = w * h;
   const sizeScale = Math.max(w, h) / 1600;
   const t = clamp((params.detail - 1) / 9, 0, 1);
@@ -932,7 +944,11 @@ function strokeRender(mask: Uint8Array, w: number, h: number, lineRadius: number
     return { ...s, pts: outPts };
   });
   const cov = new Float32Array(n);
-  drawStrokes(cov, w, h, strokes, radius, radius * 5);
+  const touch = params.touch ?? 'clean';
+  const styled = styleStrokes(strokes, radius, radius * 5, touch);
+  drawStyledStrokes(cov, w, h, styled);
+  if (touch === 'crayon') applyCrayonGrain(cov, w, h, radius);
+  if (vector) vector.out = { width: w, height: h, touch, strokes: styled, fill: anyFill ? fill : null };
 
   const out = new Uint8ClampedArray(n * 4);
   for (let i = 0; i < n; i++) writeGray(out, i, Math.max(cov[i], fill[i]));
@@ -979,7 +995,7 @@ const regionCache = new WeakMap<EdgeMaps, Map<number, Uint8Array>>();
  *   d. 線の画素をまわりの領域で埋めて、領域どうしの境目（＝線の中心）を求める
  *   その後は strokeRender で 1 本ずつなぞり直す
  */
-function regionRender(maps: EdgeMaps, params: LineArtParams): Uint8ClampedArray {
+function regionRender(maps: EdgeMaps, params: LineArtParams, vector?: { out?: LineVector }): Uint8ClampedArray {
   let byDetail = regionCache.get(maps);
   if (!byDetail) regionCache.set(maps, (byDetail = new Map()));
   let mask = byDetail.get(params.detail);
@@ -989,7 +1005,7 @@ function regionRender(maps: EdgeMaps, params: LineArtParams): Uint8ClampedArray 
     if (byDetail.size >= 2) byDetail.delete(byDetail.keys().next().value!);
     byDetail.set(params.detail, mask);
   }
-  return strokeRender(mask, maps.width, maps.height, maps.lineRadius, params, maps.sourceScale ?? 1);
+  return strokeRender(mask, maps.width, maps.height, maps.lineRadius, params, maps.sourceScale ?? 1, vector);
 }
 
 function regionMask(maps: EdgeMaps, detail: number): Uint8Array {

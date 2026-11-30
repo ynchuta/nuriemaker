@@ -530,3 +530,135 @@ export function sampleBeziers(bs: Bezier[], step: number): Pt[] {
   }
   return out;
 }
+
+/**
+ * 線のタッチ。
+ *   clean  = すっきり（今までどおり、同じ太さのなめらかな線）
+ *   pen    = ペン風（線の向きで太さが変わり、端がすっと細くなる）
+ *   hand   = 手書き風（少しゆらぐ線。太さもわずかに変わる）
+ *   crayon = クレヨン風（手書き風のゆらぎに、ざらっとした質感）
+ * どのタッチでも、線と線がつながる所（線の端）は動かさないので、塗り分けの区切りは閉じたまま。
+ */
+export type LineTouch = 'clean' | 'pen' | 'hand' | 'crayon';
+export const LINE_TOUCHES: LineTouch[] = ['clean', 'pen', 'hand', 'crayon'];
+
+/** 太さ付きの線（点ごとの半径） */
+export interface StyledStroke {
+  pts: Pt[];
+  r: number[];
+}
+
+/** 決まった種から作る乱数（同じ絵なら何度描いても同じゆらぎになる） */
+function rng(seed: number) {
+  let s = (seed * 2654435761) >>> 0 || 1;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5; s >>>= 0;
+    return s / 4294967296;
+  };
+}
+
+/** ストロークに、タッチに合わせたゆらぎ・太さの変化をつける */
+export function styleStrokes(strokes: Stroke[], radius: number, taper: number, touch: LineTouch = 'clean'): StyledStroke[] {
+  const minR = Math.max(0.6, radius * TAPER_MIN);
+  return strokes.map((s, idx) => {
+    const pts = s.pts;
+    if (pts.length === 0) return { pts: [], r: [] };
+    const acc = [0];
+    for (let k = 1; k < pts.length; k++) acc.push(acc[k - 1] + Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]));
+    const total = acc[acc.length - 1];
+    const closed = pts.length > 2 && pts[0][0] === pts[pts.length - 1][0] && pts[0][1] === pts[pts.length - 1][1];
+    // 端を細くする長さ（ペン風は長め・細め）
+    const penLike = touch === 'pen';
+    const tpBase = penLike ? taper * 1.6 : taper;
+    const tp = total < radius * 8 ? 0 : Math.min(tpBase, total * (penLike ? 0.4 : 0.3));
+    const tipR = penLike ? Math.max(0.5, radius * 0.25) : minR;
+    const rand = rng(idx + 1);
+    // ゆらぎ: 波長の違う 2 つの波を重ねる。つながる端（free でない端）では 0 にして、線どうしのつながりを保つ
+    const wobble = touch === 'hand' || touch === 'crayon';
+    const amp = wobble ? Math.min(radius * 0.9, 0.9 + radius * 0.45) : 0;
+    const wl1 = radius * 60 + 120, wl2 = radius * 18 + 40;
+    const ph1 = rand() * Math.PI * 2, ph2 = rand() * Math.PI * 2;
+    const wph = rand() * Math.PI * 2;
+    const fade = Math.max(radius * 6, 8);
+    const outPts: Pt[] = [];
+    const outR: number[] = [];
+    for (let k = 0; k < pts.length; k++) {
+      const d = acc[k];
+      let r = radius;
+      if (tp > 0) {
+        if (s.freeStart && d < tp) r = Math.min(r, tipR + (radius - tipR) * (d / tp));
+        if (s.freeEnd && total - d < tp) r = Math.min(r, tipR + (radius - tipR) * ((total - d) / tp));
+      }
+      // 線の向き
+      const a = pts[Math.max(0, k - 2)], b = pts[Math.min(pts.length - 1, k + 2)];
+      let tx = b[0] - a[0], ty = b[1] - a[1];
+      const tl = Math.hypot(tx, ty) || 1;
+      tx /= tl; ty /= tl;
+      if (penLike) {
+        // 斜めに持ったペン先: 右上がりの向きは細く、左上がり（はらい）の向きは太く
+        const nib = Math.abs(tx * Math.SQRT1_2 + ty * Math.SQRT1_2);
+        r *= 0.55 + 0.75 * nib;
+      }
+      let x = pts[k][0], y = pts[k][1];
+      if (wobble) {
+        // 端がほかの線とつながる所では動かさない（閉じた輪は全体をゆらしてよい）
+        let env = 1;
+        if (!closed) {
+          if (!s.freeStart) env = Math.min(env, d / fade);
+          if (!s.freeEnd) env = Math.min(env, (total - d) / fade);
+          env = Math.max(0, Math.min(1, env));
+          env = env * env * (3 - 2 * env);
+        }
+        const off = amp * env * (0.75 * Math.sin((d / wl1) * Math.PI * 2 + ph1) + 0.25 * Math.sin((d / wl2) * Math.PI * 2 + ph2));
+        x += -ty * off;
+        y += tx * off;
+        r *= 0.88 + 0.2 * (0.5 + 0.5 * Math.sin((d / (wl1 * 0.7)) * Math.PI * 2 + wph));
+      }
+      outPts.push([x, y]);
+      outR.push(Math.max(0.5, r));
+    }
+    return { pts: outPts, r: outR };
+  });
+}
+
+/** 太さ付きの線を描く */
+export function drawStyledStrokes(coverage: Float32Array, w: number, h: number, strokes: StyledStroke[]): void {
+  for (const s of strokes) {
+    if (s.pts.length === 0) continue;
+    if (s.pts.length === 1) { capsule(coverage, w, h, s.pts[0], s.pts[0], s.r[0], s.r[0]); continue; }
+    for (let k = 1; k < s.pts.length; k++) capsule(coverage, w, h, s.pts[k - 1], s.pts[k], s.r[k - 1], s.r[k]);
+  }
+}
+
+/** なめらかな値ノイズ（0〜1）。クレヨンのざらつきに使う */
+function valueNoise(x: number, y: number, seed: number): number {
+  const hash = (ix: number, iy: number) => {
+    let n = (ix * 374761393 + iy * 668265263 + seed * 982451653) | 0;
+    n = Math.imul(n ^ (n >>> 13), 1274126177);
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+  };
+  const x0 = Math.floor(x), y0 = Math.floor(y);
+  const fx = x - x0, fy = y - y0;
+  const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+  const a = hash(x0, y0), b = hash(x0 + 1, y0), c = hash(x0, y0 + 1), d = hash(x0 + 1, y0 + 1);
+  return (a + (b - a) * sx) * (1 - sy) + (c + (d - c) * sx) * sy;
+}
+
+/**
+ * クレヨンのざらっとした質感。線の濃さを場所ごとに少し薄くする。
+ * 線の真ん中は濃いまま残すので、線が途切れて塗り分けがつながることはない。
+ */
+export function applyCrayonGrain(coverage: Float32Array, w: number, h: number, radius: number): void {
+  const cell = Math.max(1.2, radius * 0.45);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    const v = coverage[i];
+    if (v <= 0) continue;
+    const g = 0.6 * valueNoise(x / cell, y / cell, 7) + 0.4 * valueNoise(x / (cell * 3.1), y / (cell * 3.1), 13);
+    // 縁（薄いところ）ほど欠けやすく、芯は 0.7 以上の濃さを保つ
+    const keep = v >= 0.999 ? 0.7 + 0.3 * g : v * (0.35 + 0.65 * g);
+    coverage[i] = Math.min(v, keep);
+  }
+}

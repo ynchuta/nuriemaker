@@ -122,6 +122,14 @@
             </span>
           </label>
 
+          <div class="presets" role="group" aria-label="線のタッチ">
+            <span class="label">線のタッチ</span>
+            <button class="btn btn-chip active" type="button" data-touch="clean" aria-pressed="true">すっきり</button>
+            <button class="btn btn-chip" type="button" data-touch="pen" aria-pressed="false">ペン風</button>
+            <button class="btn btn-chip" type="button" data-touch="hand" aria-pressed="false">手書き風</button>
+            <button class="btn btn-chip" type="button" data-touch="crayon" aria-pressed="false">クレヨン風</button>
+          </div>
+
           <label class="toggle">
             <input id="center-line" type="checkbox" checked />
             <span>
@@ -134,6 +142,7 @@
         <div class="button-row actions">
           <button id="print-btn" class="btn btn-primary btn-big" type="button">🖨️ A4で印刷</button>
           <button id="save-btn" class="btn" type="button">💾 画像を保存</button>
+          <button id="svg-btn" class="btn" type="button">📐 SVGで保存</button>
           <button id="crop-btn" class="btn" type="button">✂️ 切り抜く</button>
           <button id="reset-btn" class="btn" type="button">↩️ 別の画像にする</button>
         </div>

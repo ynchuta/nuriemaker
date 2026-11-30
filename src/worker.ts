@@ -1,5 +1,5 @@
 // 画面が固まらないよう、線画化は Web Worker で行う
-import { computeEdgeMaps, renderLineArt, renderRestoreLayer, type EdgeMaps, type LineArtParams } from './lineart';
+import { computeEdgeMaps, renderLineArt, renderRestoreLayer, type EdgeMaps, type LineArtParams, type LineVector } from './lineart';
 
 export type WorkerRequest =
   | { type: 'load'; id: number; width: number; height: number; pixels: ArrayBuffer; sourceScale: number }
@@ -7,7 +7,7 @@ export type WorkerRequest =
 
 export type WorkerResponse =
   | { type: 'loaded'; id: number }
-  | { type: 'rendered'; id: number; width: number; height: number; pixels: ArrayBuffer; detailPixels?: ArrayBuffer }
+  | { type: 'rendered'; id: number; width: number; height: number; pixels: ArrayBuffer; detailPixels?: ArrayBuffer; vector?: LineVector }
   | { type: 'error'; id: number; message: string };
 
 let maps: EdgeMaps | null = null;
@@ -25,7 +25,8 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
       post({ type: 'loaded', id: msg.id });
     } else if (msg.type === 'render') {
       if (!maps) throw new Error('画像がまだ読み込まれていません');
-      const out = renderLineArt(maps, msg.params);
+      const vec: { out?: LineVector } = {};
+      const out = renderLineArt(maps, msg.params, vec);
       // 「線をふやす」筆のために、元の絵の線も渡す（使う時だけ）
       // 元の絵の線の形そのもの（細かさ・太さに関係しないので、一度作ったら使い回す）
       let detail: Uint8ClampedArray | undefined;
@@ -43,6 +44,8 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
           height: maps.height,
           pixels: out.buffer as ArrayBuffer,
           detailPixels: detail?.buffer as ArrayBuffer | undefined,
+          // SVG 保存用の線の形（線のタッチを付けたもの）
+          vector: vec.out,
         },
         transfer,
       );
