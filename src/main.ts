@@ -1,6 +1,7 @@
 import './style.css';
 import { PRESETS, type LineArtParams } from './lineart';
 import type { WorkerRequest, WorkerResponse } from './worker';
+import { ERASE, RESTORE, composeColored, hasValue, paintSegment, type DirtyRect } from './touchup';
 
 /** 線画化するときの長辺の大きさ（px）。A4 に印刷して約 150dpi */
 const WORK_SIZE = 1600;
@@ -84,7 +85,7 @@ function requestRender() {
   renderInFlight = true;
   renderPending = false;
   showBusy(lastResult !== null);
-  send({ type: 'render', id: loadedId, params: currentParams() });
+  send({ type: 'render', id: loadedId, params: currentParams(), withDetail: needDetail() });
 }
 
 /**
@@ -109,7 +110,7 @@ worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
   } else if (msg.type === 'rendered') {
     renderInFlight = false;
     if (msg.id === loadedId) {
-      drawResult(msg.width, msg.height, msg.pixels);
+      drawResult(msg.width, msg.height, msg.pixels, msg.detailPixels);
     }
     if (renderPending || pendingLoadId >= 0) {
       if (pendingLoadId < 0) requestRender();
@@ -130,30 +131,41 @@ worker.onerror = () => {
 
 // 線画の元データ（白黒）。線の色を変えるときは、これに色を付け直すだけで済む
 let lastResult: { w: number; h: number; pixels: Uint8ClampedArray } | null = null;
+/** 細かさ最大の線画（「線をふやす」筆で使う。使うまでは作らない） */
+let detailResult: Uint8ClampedArray | null = null;
+/** 拡大画面で手直しした所（touchup.ts 参照）。画像や切り抜きを変えると消える */
+let editMask: Int8Array | null = null;
+/** 色を付けた結果（キャンバスに描く直前のもの） */
+let colored: ImageData | null = null;
 
-function drawResult(w: number, h: number, pixels: ArrayBuffer) {
+function drawResult(w: number, h: number, pixels: ArrayBuffer, detailPixels?: ArrayBuffer) {
   lastResult = { w, h, pixels: new Uint8ClampedArray(pixels) };
+  detailResult = detailPixels ? new Uint8ClampedArray(detailPixels) : null;
+  if (editMask && editMask.length !== w * h) resetEdits();
   paintResult();
   editorMessage.textContent = '';
 }
 
-/** 白黒の線画に、選んだ線の色を付けてキャンバスに描く */
-function paintResult() {
+/** 白黒の線画に手直しを重ね、選んだ線の色を付けてキャンバスに描く。rect を渡すとその範囲だけ */
+function paintResult(rect?: DirtyRect | null) {
   if (!lastResult) return;
   const { w, h, pixels } = lastResult;
-  const [cr, cg, cbl] = lineColor;
-  const out = new Uint8ClampedArray(pixels.length);
-  for (let i = 0; i < pixels.length; i += 4) {
-    const ink = 1 - pixels[i] / 255; // 0 = 白、1 = 線
-    out[i] = 255 - (255 - cr) * ink;
-    out[i + 1] = 255 - (255 - cg) * ink;
-    out[i + 2] = 255 - (255 - cbl) * ink;
-    out[i + 3] = 255;
+  const full = !rect || !colored || colored.width !== w || colored.height !== h;
+  const r: DirtyRect = full ? { x0: 0, y0: 0, x1: w, y1: h } : rect!;
+  if (full) colored = new ImageData(w, h);
+  const img = colored!;
+  composeColored(pixels, detailResult, editMask, w, r, lineColor, img.data);
+  if (full) {
+    resultCanvas.width = w;
+    resultCanvas.height = h;
+    resultCanvas.getContext('2d')!.putImageData(img, 0, 0);
+  } else {
+    resultCanvas.getContext('2d')!.putImageData(img, 0, 0, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
   }
-  resultCanvas.width = w;
-  resultCanvas.height = h;
-  resultCanvas.getContext('2d')!.putImageData(new ImageData(out, w, h), 0, 0);
-  if (!zoomOverlay.hidden) refreshZoomImage();
+  if (!zoomOverlay.hidden) {
+    if (full || zoomCanvas.width !== w || zoomCanvas.height !== h) refreshZoomImage();
+    else zoomCanvas.getContext('2d')!.putImageData(img, 0, 0, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -174,75 +186,247 @@ document.querySelectorAll<HTMLButtonElement>('[data-line-color]').forEach((btn) 
 // ---------------------------------------------------------------------------
 const zoomOverlay = $<HTMLDivElement>('zoom');
 const zoomScroller = $<HTMLDivElement>('zoom-scroller');
-const zoomImg = $<HTMLImageElement>('zoom-img');
+const zoomCanvas = $<HTMLCanvasElement>('zoom-canvas');
 const zoomLevelOut = $<HTMLSpanElement>('zoom-level');
-const ZOOM_STEPS = [1, 1.5, 2, 3, 4, 6];
-let zoomIndex = 2;
+const zoomHint = $<HTMLParagraphElement>('zoom-hint');
+const undoBtn = $<HTMLButtonElement>('undo-btn');
+const brushRing = $<HTMLDivElement>('brush-ring');
+const touchupNote = $<HTMLParagraphElement>('touchup-note');
+const ZOOM_MIN = 1;
+const ZOOM_MAX = 16;
+let zoom = 2;
+
+type Tool = 'move' | 'erase' | 'restore';
+let tool: Tool = 'move';
+const TOOL_HINTS: Record<Tool, string> = {
+  move: '指やマウスで動かせます。2本の指で広げると、もっと大きくなります',
+  erase: 'いらない線を、指やマウスでこすって消します',
+  restore: '線が足りない所をなぞると、元の絵の線が出てきます',
+};
+
+/** 「線をふやす」筆のために、細かさ最大の線画も作る必要があるか */
+function needDetail(): boolean {
+  return tool === 'restore' || (editMask !== null && hasValue(editMask, RESTORE));
+}
 
 function refreshZoomImage() {
-  zoomImg.src = resultCanvas.toDataURL('image/png');
+  if (!lastResult) return;
+  zoomCanvas.width = resultCanvas.width;
+  zoomCanvas.height = resultCanvas.height;
+  zoomCanvas.getContext('2d')!.drawImage(resultCanvas, 0, 0);
 }
 
-function applyZoom(keepCenter = true) {
-  const scroller = zoomScroller;
-  // 拡大の前後で、見ている場所の中心がずれないようにする
-  const cx = (scroller.scrollLeft + scroller.clientWidth / 2) / Math.max(1, scroller.scrollWidth);
-  const cy = (scroller.scrollTop + scroller.clientHeight / 2) / Math.max(1, scroller.scrollHeight);
-  const z = ZOOM_STEPS[zoomIndex];
-  // 「1倍」= 画面の幅にちょうど収まる大きさ
-  const fitW = scroller.clientWidth - 16;
-  const fitH = scroller.clientHeight - 16;
-  const fit = Math.min(fitW / resultCanvas.width, fitH / resultCanvas.height);
-  zoomImg.style.width = `${Math.round(resultCanvas.width * fit * z)}px`;
-  zoomLevelOut.textContent = `${z}ばい`;
-  if (keepCenter) {
-    scroller.scrollLeft = cx * scroller.scrollWidth - scroller.clientWidth / 2;
-    scroller.scrollTop = cy * scroller.scrollHeight - scroller.clientHeight / 2;
-  }
+/** 「1倍」= 画面にちょうど収まる大きさ（CSS px / 線画の px） */
+function fitScale() {
+  const fitW = zoomScroller.clientWidth - 16;
+  const fitH = zoomScroller.clientHeight - 16;
+  return Math.min(fitW / zoomCanvas.width, fitH / zoomCanvas.height);
 }
+
+/**
+ * 拡大率を変える。絵の上の点 frac（0〜1）が、画面の点 at に来るようにスクロールする。
+ * 省略したときは画面の真ん中を中心に拡大する。
+ */
+function setZoom(z: number, frac?: { x: number; y: number }, at?: { x: number; y: number }) {
+  const box = zoomScroller.getBoundingClientRect();
+  const center = { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+  const anchor = at ?? center;
+  if (!frac) {
+    const r0 = zoomCanvas.getBoundingClientRect();
+    frac = { x: (anchor.x - r0.left) / r0.width, y: (anchor.y - r0.top) / r0.height };
+  }
+  zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+  zoomCanvas.style.width = `${Math.round(zoomCanvas.width * fitScale() * zoom)}px`;
+  const r1 = zoomCanvas.getBoundingClientRect();
+  zoomScroller.scrollLeft += r1.left + frac.x * r1.width - anchor.x;
+  zoomScroller.scrollTop += r1.top + frac.y * r1.height - anchor.y;
+  zoomLevelOut.textContent = `${zoom < 10 ? Math.round(zoom * 10) / 10 : Math.round(zoom)}ばい`;
+}
+
+function setTool(next: Tool) {
+  tool = next;
+  document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => {
+    b.setAttribute('aria-pressed', String(b.dataset.tool === next));
+  });
+  zoomOverlay.dataset.tool = next;
+  zoomHint.textContent = TOOL_HINTS[next];
+  brushRing.hidden = true;
+  // 線をふやす筆を選んだら、細かさ最大の線画を先に作っておく
+  if (next === 'restore' && !detailResult) requestRender();
+}
+document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => {
+  b.addEventListener('click', () => setTool(b.dataset.tool as Tool));
+});
 
 $<HTMLButtonElement>('zoom-btn').addEventListener('click', () => {
   refreshZoomImage();
   zoomOverlay.hidden = false;
   document.body.classList.add('no-scroll');
-  zoomIndex = 2;
-  applyZoom(false);
-  // 真ん中あたりから見せる
-  zoomScroller.scrollLeft = (zoomScroller.scrollWidth - zoomScroller.clientWidth) / 2;
-  zoomScroller.scrollTop = (zoomScroller.scrollHeight - zoomScroller.clientHeight) / 2;
+  setTool('move');
+  setZoom(2, { x: 0.5, y: 0.5 }); // 真ん中あたりから見せる
 });
-$<HTMLButtonElement>('zoom-in').addEventListener('click', () => {
-  zoomIndex = Math.min(ZOOM_STEPS.length - 1, zoomIndex + 1);
-  applyZoom();
-});
-$<HTMLButtonElement>('zoom-out').addEventListener('click', () => {
-  zoomIndex = Math.max(0, zoomIndex - 1);
-  applyZoom();
-});
+$<HTMLButtonElement>('zoom-in').addEventListener('click', () => setZoom(zoom * 1.5));
+$<HTMLButtonElement>('zoom-out').addEventListener('click', () => setZoom(zoom / 1.5));
 $<HTMLButtonElement>('zoom-close').addEventListener('click', () => {
   zoomOverlay.hidden = true;
+  brushRing.hidden = true;
   document.body.classList.remove('no-scroll');
+  if (tool === 'restore' && !needDetail()) {
+    tool = 'move'; // 使わなかったなら、細かさ最大の線画はもう作らない
+  }
+});
+window.addEventListener('resize', () => {
+  if (!zoomOverlay.hidden) setZoom(zoom);
+});
+// トラックパッドのピンチ（ctrl+ホイール）で拡大
+zoomScroller.addEventListener(
+  'wheel',
+  (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    setZoom(zoom * Math.exp(-e.deltaY * 0.01), undefined, { x: e.clientX, y: e.clientY });
+  },
+  { passive: false },
+);
+
+// --- 手直しの記録と「ひとつ戻す」 ---
+const undoStack: Int8Array[] = [];
+const UNDO_LIMIT = 30;
+
+function resetEdits() {
+  editMask = null;
+  undoStack.length = 0;
+  updateEditUi();
+}
+
+function updateEditUi() {
+  undoBtn.disabled = undoStack.length === 0;
+  touchupNote.hidden = !editMask || !(hasValue(editMask, ERASE) || hasValue(editMask, RESTORE));
+}
+
+undoBtn.addEventListener('click', () => {
+  const prev = undoStack.pop();
+  if (!prev) return;
+  editMask = prev;
+  paintResult();
+  updateEditUi();
 });
 
-// 指やマウスでつかんで動かす
-let pan: { x: number; y: number; left: number; top: number; id: number } | null = null;
+// --- 指・マウスの操作 ---
+// 1本指: 「うごかす」なら動かす、消しゴム・筆なら塗る。2本指: 拡大縮小と移動
+const pointers = new Map<number, { x: number; y: number }>();
+type Gesture =
+  | { kind: 'pan'; x: number; y: number; left: number; top: number }
+  | { kind: 'draw'; last: { x: number; y: number } }
+  | { kind: 'pinch'; frac: { x: number; y: number }; z0: number; d0: number };
+let gesture: Gesture | null = null;
+
+/** 筆の大きさ（画面上の半径 CSS px）。拡大しても画面上の大きさは同じ */
+const brushCssRadius = (e: PointerEvent) => (e.pointerType === 'mouse' ? 10 : 16);
+
+function toImage(clientX: number, clientY: number) {
+  const r = zoomCanvas.getBoundingClientRect();
+  return {
+    x: ((clientX - r.left) / r.width) * zoomCanvas.width,
+    y: ((clientY - r.top) / r.height) * zoomCanvas.height,
+  };
+}
+
+function showRing(e: PointerEvent) {
+  if (tool === 'move') return;
+  const d = brushCssRadius(e) * 2;
+  brushRing.style.width = brushRing.style.height = `${d}px`;
+  brushRing.style.transform = `translate(${e.clientX - d / 2}px, ${e.clientY - d / 2}px)`;
+  brushRing.hidden = false;
+}
+
+function strokeTo(e: PointerEvent, from: { x: number; y: number } | null) {
+  if (!lastResult || !editMask) return;
+  const { w, h } = lastResult;
+  const p = toImage(e.clientX, e.clientY);
+  const r = brushCssRadius(e) / (zoomCanvas.getBoundingClientRect().width / w);
+  const value = tool === 'erase' ? ERASE : RESTORE;
+  const a = from ?? p;
+  const dirty = paintSegment(editMask, w, h, a.x, a.y, p.x, p.y, r, value);
+  if (dirty) paintResult(dirty);
+  if (gesture?.kind === 'draw') gesture.last = p;
+}
+
+function midpoint() {
+  const [a, b] = [...pointers.values()];
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y) };
+}
+
 zoomScroller.addEventListener('pointerdown', (e) => {
-  if (e.pointerType === 'touch') return; // スマホは標準のスクロールに任せる
-  pan = { x: e.clientX, y: e.clientY, left: zoomScroller.scrollLeft, top: zoomScroller.scrollTop, id: e.pointerId };
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   zoomScroller.setPointerCapture(e.pointerId);
+  if (pointers.size === 2) {
+    // 2本目の指が来たら、描きかけの線は取り消して拡大縮小に切り替える
+    if (gesture?.kind === 'draw') {
+      editMask = undoStack.pop() ?? editMask;
+      paintResult();
+      updateEditUi();
+    }
+    const m = midpoint();
+    const r = zoomCanvas.getBoundingClientRect();
+    gesture = {
+      kind: 'pinch',
+      frac: { x: (m.x - r.left) / r.width, y: (m.y - r.top) / r.height },
+      z0: zoom,
+      d0: Math.max(1, m.d),
+    };
+    brushRing.hidden = true;
+    return;
+  }
+  if (pointers.size > 2) return;
+  if (tool === 'move' || !lastResult) {
+    gesture = { kind: 'pan', x: e.clientX, y: e.clientY, left: zoomScroller.scrollLeft, top: zoomScroller.scrollTop };
+    return;
+  }
+  const { w, h } = lastResult;
+  if (!editMask) editMask = new Int8Array(w * h);
+  undoStack.push(editMask.slice());
+  if (undoStack.length > UNDO_LIMIT) undoStack.shift();
+  gesture = { kind: 'draw', last: toImage(e.clientX, e.clientY) };
+  strokeTo(e, null);
+  showRing(e);
 });
+
 zoomScroller.addEventListener('pointermove', (e) => {
-  if (!pan || e.pointerId !== pan.id) return;
-  zoomScroller.scrollLeft = pan.left - (e.clientX - pan.x);
-  zoomScroller.scrollTop = pan.top - (e.clientY - pan.y);
+  if (e.pointerType === 'mouse' && !pointers.has(e.pointerId)) {
+    // マウスは押していなくても、筆の大きさの丸を出しておく
+    if (tool !== 'move' && e.target === zoomCanvas) showRing(e);
+    else brushRing.hidden = true;
+    return;
+  }
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (!gesture) return;
+  if (gesture.kind === 'pan') {
+    zoomScroller.scrollLeft = gesture.left - (e.clientX - gesture.x);
+    zoomScroller.scrollTop = gesture.top - (e.clientY - gesture.y);
+  } else if (gesture.kind === 'draw') {
+    strokeTo(e, gesture.last);
+    showRing(e);
+  } else if (gesture.kind === 'pinch' && pointers.size >= 2) {
+    const m = midpoint();
+    setZoom((gesture.z0 * m.d) / gesture.d0, gesture.frac, m);
+  }
 });
-const endPan = () => {
-  pan = null;
+
+const endPointer = (e: PointerEvent) => {
+  if (!pointers.delete(e.pointerId)) return;
+  if (gesture?.kind === 'draw') {
+    updateEditUi();
+    if (e.pointerType !== 'mouse') brushRing.hidden = true;
+  }
+  if (pointers.size === 0 || gesture?.kind === 'pinch') gesture = null;
 };
-zoomScroller.addEventListener('pointerup', endPan);
-zoomScroller.addEventListener('pointercancel', endPan);
-window.addEventListener('resize', () => {
-  if (!zoomOverlay.hidden) applyZoom();
+zoomScroller.addEventListener('pointerup', endPointer);
+zoomScroller.addEventListener('pointercancel', endPointer);
+zoomScroller.addEventListener('pointerleave', (e) => {
+  if (e.pointerType === 'mouse' && !pointers.has(e.pointerId)) brushRing.hidden = true;
 });
 
 // ---------------------------------------------------------------------------
@@ -329,6 +513,8 @@ function prepareAndSend() {
   pendingLoadId = id;
   loadedId = -1;
   lastResult = null; // 前の画像の線画で色の塗り直しをしないように
+  detailResult = null;
+  resetEdits(); // 手直しは前の画像（切り抜き）の位置のものなので消す
   showBusy(false);
   send({ type: 'load', id, width: w, height: h, pixels: data.data.buffer as ArrayBuffer, sourceScale: scale }, [
     data.data.buffer as ArrayBuffer,

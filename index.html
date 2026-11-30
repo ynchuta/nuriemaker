@@ -69,7 +69,7 @@
             <div id="busy" class="busy" hidden><span class="spinner"></span><span class="busy-text">線画にしています…</span></div>
           </div>
           <div class="preview-buttons">
-            <button id="zoom-btn" class="btn btn-small" type="button">🔍 大きく<span class="pc-only">して</span>見る</button>
+            <button id="zoom-btn" class="btn btn-small" type="button">🔍 大きくして直す</button>
             <button id="compare-btn" class="btn btn-small compare" type="button" aria-label="押している間、元の絵">👀 <span class="pc-only">押している間、</span><span class="sp-only">押すと</span>元の絵</button>
           </div>
         </div>
@@ -80,6 +80,7 @@
         <h2>② 調整して印刷</h2>
         <p class="hint live-hint">動かすと、すぐ<span class="pc-only">左</span><span class="sp-only">上</span>の絵が変わります</p>
         <p id="editor-message" class="message" role="status" aria-live="polite"></p>
+        <p id="touchup-note" class="hint touchup-note" hidden>✋ 手で直した所があります。「大きくして直す」の ↩️ で取り消せます</p>
 
         <div class="controls">
           <div class="colors" role="group" aria-label="線の色">
@@ -162,16 +163,23 @@
       </footer>
     </div>
 
-    <!-- 拡大表示 -->
-    <div id="zoom" class="zoom no-print" hidden role="dialog" aria-label="大きくして見る">
+    <!-- 拡大して直す -->
+    <div id="zoom" class="zoom no-print" hidden role="dialog" aria-label="大きくして直す" data-tool="move">
       <div class="zoom-bar">
         <button id="zoom-out" class="btn zoom-round" type="button" aria-label="小さく">－</button>
         <span id="zoom-level" class="zoom-level">2ばい</span>
         <button id="zoom-in" class="btn zoom-round" type="button" aria-label="大きく">＋</button>
-        <button id="zoom-close" class="btn btn-primary" type="button">✕ とじる</button>
+        <button id="zoom-close" class="btn btn-primary" type="button">✓ できた</button>
       </div>
-      <div id="zoom-scroller" class="zoom-scroller"><img id="zoom-img" alt="塗り絵を大きくしたもの" draggable="false" /></div>
-      <p class="zoom-hint">指やマウスで動かして、線のようすを確かめてね</p>
+      <div id="zoom-scroller" class="zoom-scroller"><canvas id="zoom-canvas" aria-label="塗り絵を大きくしたもの"></canvas></div>
+      <p id="zoom-hint" class="zoom-hint">指やマウスで動かせます。2本の指で広げると、もっと大きくなります</p>
+      <div class="zoom-tools" role="group" aria-label="なおす道具">
+        <button class="btn tool" type="button" data-tool="move" aria-pressed="true"><span class="tool-icon" aria-hidden="true">✋</span>うごかす</button>
+        <button class="btn tool" type="button" data-tool="erase" aria-pressed="false"><span class="tool-icon" aria-hidden="true">🧽</span>線をけす</button>
+        <button class="btn tool" type="button" data-tool="restore" aria-pressed="false"><span class="tool-icon" aria-hidden="true">🖌️</span>線をふやす</button>
+        <button id="undo-btn" class="btn tool" type="button" disabled><span class="tool-icon" aria-hidden="true">↩️</span>ひとつ戻す</button>
+      </div>
+      <div id="brush-ring" class="brush-ring" hidden></div>
     </div>
 
     <!-- 印刷用（画面には出ない） -->

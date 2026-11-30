@@ -351,6 +351,7 @@ input[type='range'] {
   max-width: 100%;
   max-height: 65vh;
   touch-action: none;
+  min-height: 0;
   cursor: crosshair;
   border-radius: 6px;
   background: #eee;
@@ -442,13 +443,20 @@ body.no-scroll {
 .zoom-scroller {
   flex: 1;
   overflow: auto;
-  -webkit-overflow-scrolling: touch;
   cursor: grab;
   padding: 8px;
   display: grid;
   place-items: safe center;
+  /* 指の操作（動かす・塗る・2本指の拡大）はすべて自前で扱う */
+  touch-action: none;
+  min-height: 0;
+  overscroll-behavior: contain;
 }
-.zoom-scroller img {
+.zoom[data-tool='erase'] .zoom-scroller,
+.zoom[data-tool='restore'] .zoom-scroller {
+  cursor: none;
+}
+.zoom-scroller canvas {
   display: block;
   background: #fff;
   max-width: none;
@@ -459,7 +467,54 @@ body.no-scroll {
   color: #fff;
   text-align: center;
   font-size: 0.85rem;
-  margin: 6px 0 10px;
+  margin: 6px 8px 4px;
+}
+.zoom-tools {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  padding: 4px 8px 10px;
+  max-width: 560px;
+  width: 100%;
+  margin: 0 auto;
+}
+.zoom-tools .tool {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 2px;
+  font-size: 0.85rem;
+  min-height: 60px;
+  white-space: nowrap;
+}
+.zoom-tools .tool-icon {
+  font-size: 1.4rem;
+  line-height: 1.1;
+}
+.zoom-tools .tool[aria-pressed='true'] {
+  background: #ffe2cc;
+  border-color: #ff8a3d;
+  box-shadow: inset 0 0 0 2px #ff8a3d;
+}
+.zoom-tools .tool:disabled {
+  opacity: 0.45;
+}
+.brush-ring {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 101;
+  border: 2px solid #ff8a3d;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px #fff;
+  pointer-events: none;
+}
+.zoom[data-tool='restore'] .brush-ring {
+  border-color: #1e5fd6;
+}
+.touchup-note {
+  margin: 4px 0 8px;
 }
 
 /* ---------------------------------------------------------------
