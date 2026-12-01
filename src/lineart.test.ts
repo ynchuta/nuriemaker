@@ -228,7 +228,7 @@ describe('lineart', () => {
     expect(inner).toBe(0);
   });
 
-  it('黒と濃い青の目は 1 つの面にまとまり、外の輪郭と中の白い光（丸の中の丸）だけになる', () => {
+  it('黒い瞳と濃い青の虹彩の目は、白い光の丸と、瞳と虹彩の境目の線が残る（塗り分けられる）', () => {
     const w = 600, h = 600;
     // 肌色の上に、黒いふち線で囲んだだ円の目。上は黒、下は濃い青、黒の中に白い光
     const img = makeImage(w, h, (x, y) => {
@@ -249,10 +249,15 @@ describe('lineart', () => {
     expect(near(296, 290)).toBe(true);
     expect(near(283, 268)).toBe(true);
     expect(near(309, 268)).toBe(true);
-    // 黒と濃い青のさかいめ（目の真ん中あたり）には線を引かない
-    let cut = 0;
-    for (let y = 295; y <= 335; y++) for (let x = 280; x <= 320; x++) if (isBlack(out, w, x, y)) cut++;
-    expect(cut).toBe(0);
+    // 黒と濃い青のさかいめ（y = 315 あたり）には、目の左右をつなぐ線がある
+    for (const x of [285, 300, 315]) expect(near(x, 315, 5)).toBe(true);
+    // 境目の線は 1 本で、まっすぐに近い（上下にギザギザしない）
+    for (const x of [285, 300, 315]) {
+      let ys: number[] = [];
+      for (let y = 300; y <= 330; y++) if (isBlack(out, w, x, y)) ys.push(y);
+      expect(ys.length).toBeGreaterThan(0);
+      expect(ys[ys.length - 1] - ys[0]).toBeLessThan(10);
+    }
   });
 
   it('線の合流点が黒い塊にならない', () => {

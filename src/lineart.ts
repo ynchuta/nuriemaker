@@ -13,7 +13,7 @@
 //      瞳のような丸い塊や、目・口などの小さな部品は元の形のまま塗り足す（src/strokes.ts）
 //   6. （中心線モードでないとき）見つけた線をそのまま太らせる（「線の太さ」）
 
-import { srm, mergeSmall, mergeShading, type Seg } from './segment';
+import { srm, mergeSmall, mergeShading, toLab, type Seg } from './segment';
 import { fitBeziers, sampleBeziers, closeGaps, drawStyledStrokes, styleStrokes, applyCrayonGrain, type LineTouch, type StyledStroke, dropShortGroups, extendFreeEnds, findCorners, removeStaircase, smoothKeepingCorners, traceSkeleton } from './strokes';
 
 export interface LineArtParams {
@@ -65,6 +65,8 @@ export interface EdgeMaps {
 export const debugStages: {
   sink?: (stage: string, mask: Uint8Array) => void;
   corners?: (pts: [number, number][], corners: number[]) => void;
+  /** 領域分けの途中のラベル（調べもの用） */
+  labels?: (stage: string, label: Int32Array, mean: Float32Array) => void;
 } = {};
 
 /** 元画像で、1 本の線とみなす太さの半分（px） */
@@ -121,6 +123,14 @@ export const REGION = {
   eyeGray: 130,
   /** 目としてまとめる面の合計の広さの上限（拡大前の画素数。黒い髪のような大きな面はまとめない） */
   eyeMergeMax: 1200,
+  /**
+   * 目の中の暗い面どうしでも、色の差（ΔE）がこれより大きければまとめない。
+   * 黒い瞳と青い虹彩のように子どもが塗り分けたい境目は残し、黒とそのにじみ（ほぼ同じ色）だけを 1 つにする
+   */
+  eyeSplitDE: 12,
+  /** 目の中の色の境目をならす多数決の半径（元画像の px）と回数 */
+  eyeSmoothRadius: 3,
+  eyeSmoothPasses: 6,
   /** 塗る面の中の暗い線は、面の平均よりこれ以上暗いところだけ（0〜255） */
   inkContrast: 25,
   /** 面積 ÷ 太さ² がこれ以上なら「長い帯」（輪郭線のつながりなど） */
@@ -1037,7 +1047,9 @@ function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
   rescueFaintStrokes(ink, maps, th.lineThreshold);
   // b. 色の領域分け
   let seg = srm(maps.rgb!, w, h, lerp(REGION.Q[0], REGION.Q[1], t));
+  debugStages.labels?.('srm', seg.label.slice(), seg.mean.slice());
   seg = mergeSmall(seg, maps.rgb!, w, h, lerp(REGION.minArea[0], REGION.minArea[1], t) * src * src);
+  debugStages.labels?.('small', seg.label.slice(), seg.mean.slice());
 
   // 境目のガタつき（階段状・1 画素のでっぱり）を、まわりの多数決でならす
   for (let it = 0; it < REGION.modePasses; it++) modeFilter(seg.label, w, h, Math.max(1, Math.round(src * REGION.modeRadius)));
@@ -1047,8 +1059,10 @@ function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
     const thinR = thinRegions(seg, w, h, Math.max(3, 2.2 * src), ink);
     seg = mergeShading(seg, w, h, lerp(REGION.shadeHue[0], REGION.shadeHue[1], t), lerp(REGION.shadeDE[0], REGION.shadeDE[1], t), 25, thinR);
   }
+  debugStages.labels?.('shading', seg.label.slice(), seg.mean.slice());
   // 塗れないほど小さい領域は、色の近い隣の領域にまとめる（ギザギザの小さな輪っかを出さない）
   seg = mergeSmall(seg, maps.rgb!, w, h, lerp(REGION.paperMinArea[0], REGION.paperMinArea[1], t) * sizeScale * sizeScale);
+  debugStages.labels?.('paper', seg.label.slice(), seg.mean.slice());
   // c. 暗くて細い領域は「線」（輪郭線そのもの）。太い暗い領域（目の黒いところ）は面として扱う
   const R = seg.count;
   const gray = maps.gray;
@@ -1138,7 +1152,21 @@ function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
     const smallMax = REGION.eyeMergeMax * src * src;
     const usz = Float64Array.from(seg.size);
     const hasDark = Uint8Array.from(dark);
+    const sum = new Float64Array(R * 3);
+    for (let r = 0; r < R; r++) for (let c = 0; c < 3; c++) sum[r * 3 + c] = seg.mean[r * 3 + c] * seg.size[r];
+    const labOf = (r: number) => toLab(sum[r * 3] / usz[r], sum[r * 3 + 1] / usz[r], sum[r * 3 + 2] / usz[r]);
+    // 色がはっきり違う（黒い瞳と青い虹彩など）なら、塗り分けられるように別の面のままにする
+    const sameColor = (a: number, b: number) => {
+      const A = labOf(a), B = labOf(b);
+      const d = Math.hypot(A[0] - B[0], A[1] - B[1], A[2] - B[2]);
+      return d <= REGION.eyeSplitDE;
+    };
     const eyeish = (r: number) => !inkRegion[r] && seg.size[r] <= smallMax && meanGray[r] < REGION.eyeGray;
+    const epar = new Int32Array(R);
+    for (let r = 0; r < R; r++) epar[r] = r;
+    const efind = (r: number) => { while (epar[r] !== r) { epar[r] = epar[epar[r]]; r = epar[r]; } return r; };
+    const esz = Float64Array.from(seg.size);
+    const eDark = Uint8Array.from(dark);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const i = y * w + x, a = lab[i];
       if (a < 0 || !eyeish(a)) continue;
@@ -1146,18 +1174,28 @@ function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
         if (j < 0) continue;
         const b = lab[j];
         if (b < 0 || b === a || !eyeish(b)) continue;
+        // 色がちがっても、同じ目のなかの面どうしとして覚えておく（目の中の線を消すため）
+        const ea = efind(a), eb = efind(b);
+        if (ea !== eb && esz[ea] + esz[eb] <= smallMax) { epar[eb] = ea; esz[ea] += esz[eb]; eDark[ea] = eDark[ea] | eDark[eb]; }
         const ra = find(a), rb = find(b);
-        if (ra === rb || !(hasDark[ra] || hasDark[rb]) || usz[ra] + usz[rb] > smallMax) continue;
+        if (ra === rb || !(hasDark[ra] || hasDark[rb]) || usz[ra] + usz[rb] > smallMax || !sameColor(ra, rb)) continue;
         par[rb] = ra; usz[ra] += usz[rb]; hasDark[ra] = hasDark[ra] | hasDark[rb];
+        for (let c = 0; c < 3; c++) sum[ra * 3 + c] += sum[rb * 3 + c];
       }
     }
-      for (let i = 0; i < n; i++) if (lab[i] >= 0) {
+    const eyePart = new Uint8Array(R);
+    for (let i = 0; i < n; i++) if (lab[i] >= 0) {
       const g = find(lab[i]);
-      // まとめた目の中の線（黒の上の黒い線）は見えないので消す
-      if (hasDark[g] && eyeish(lab[i])) ink[i] = 0;
+      // 目の中の線（黒の上の黒い線、目のふち線）は消して、面の境目として描き直す（二重線にしない）
+      if (eyeish(lab[i]) && (hasDark[g] || eDark[efind(lab[i])])) ink[i] = 0;
+      if (eyeish(lab[i])) eyePart[g] = 1;
       lab[i] = g;
     }
+    // 目の中で残した色の境目（瞳と虹彩など）は、元が小さくてギザギザしやすいので、
+    // 目の中だけで多数決をくり返して、なめらかな丸い境目にする
+    smoothParts(lab, w, h, eyePart, Math.max(2, Math.round(REGION.eyeSmoothRadius * src)), REGION.eyeSmoothPasses);
   }
+  debugStages.labels?.('final', lab.slice(), seg.mean.slice());
   const mask = ink.slice();
   for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) {
     const i = y * w + x;
@@ -1171,6 +1209,73 @@ function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
   removeSmallComponents(mask, w, h, Math.max(2, Math.round(th.minArea * sizeScale ** 2 * 0.5)));
   debugStages.sink?.('cleaned', mask.slice());
   return mask;
+}
+
+/**
+ * 指定した面（part[label] = 1）どうしの境目だけを、丸い窓の多数決でならす。
+ * ほかの面の画素は変えず、数にも入れないので、目の外の輪郭や白い光の形は変わらない
+ */
+function smoothParts(label: Int32Array, w: number, h: number, part: Uint8Array, r: number, passes: number) {
+  const n = w * h, R = part.length;
+  const isPart = (l: number) => l >= 0 && l < R && part[l] === 1;
+  // 面ごとの太さ（縁からの最大距離）。小さい瞳がならしで消えないよう、窓の半径をその 8 割までにする
+  const edge = new Uint8Array(n);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, l = label[i];
+    if ((x + 1 < w && label[i + 1] !== l) || (x > 0 && label[i - 1] !== l) || (y + 1 < h && label[i + w] !== l) || (y > 0 && label[i - w] !== l)) edge[i] = 1;
+  }
+  const d = distanceTransform(edge, w, h);
+  const maxIn = new Float32Array(R);
+  for (let i = 0; i < n; i++) { const l = label[i]; if (isPart(l) && d[i] > maxIn[l]) maxIn[l] = d[i]; }
+  const radOf = (l: number) => Math.max(1, Math.min(r, Math.floor(maxIn[l] * 0.8)));
+  const offsByR: number[][][] = [];
+  for (let rr = 1; rr <= r; rr++) {
+    const o: number[][] = [];
+    for (let dy = -rr; dy <= rr; dy++) for (let dx = -rr; dx <= rr; dx++) if (dx * dx + dy * dy <= rr * rr + rr) o.push([dx, dy]);
+    offsByR[rr] = o;
+  }
+  const counts = new Map<number, number>();
+  for (let it = 0; it < passes; it++) {
+    const src = label.slice();
+    let changed = false;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x, me = src[i];
+      if (!isPart(me)) continue;
+      // 境目の近く（窓の中にほかの面がある）だけを見る。窓は、境目をはさむ面のうち細いほうに合わせる
+      let rad = radOf(me), mixed = false;
+      for (let dy = -r; dy <= r && !mixed; dy += r) for (let dx = -r; dx <= r; dx += r) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const l = src[yy * w + xx];
+        if (l !== me && isPart(l)) { mixed = true; break; }
+      }
+      if (!mixed) {
+        // 粗く見てほかの面がなくても、すぐ隣にあれば見る
+        for (const j of [x + 1 < w ? i + 1 : i, x > 0 ? i - 1 : i, y + 1 < h ? i + w : i, y > 0 ? i - w : i]) if (src[j] !== me && isPart(src[j])) mixed = true;
+      }
+      if (!mixed) continue;
+      for (const [dx, dy] of offsByR[r]) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const l = src[yy * w + xx];
+        if (l !== me && isPart(l)) rad = Math.min(rad, radOf(l));
+      }
+      counts.clear();
+      let best = me, bc = 0, kinds = 0;
+      for (const [dx, dy] of offsByR[rad]) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const l = src[yy * w + xx];
+        if (!isPart(l)) continue;
+        const c = (counts.get(l) ?? 0) + 1;
+        if (c === 1) kinds++;
+        counts.set(l, c);
+        if (c > bc || (c === bc && l === me)) { bc = c; best = l; }
+      }
+      if (kinds > 1 && best !== me) { label[i] = best; changed = true; }
+    }
+    if (!changed) break;
+  }
 }
 
 /** ラベルの多数決フィルタ（半径 r の正方形） */
