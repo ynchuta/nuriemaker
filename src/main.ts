@@ -1,5 +1,7 @@
 import './style.css';
-import { PRESETS, type LineArtParams } from './lineart';
+import { PRESETS, type LineArtParams, type LineVector } from './lineart';
+import type { LineTouch } from './strokes';
+import { buildSvg } from './svg';
 import type { WorkerRequest, WorkerResponse } from './worker';
 import { ERASE, RESTORE, composeColored, hasValue, paintSegment, type DirtyRect } from './touchup';
 
@@ -31,6 +33,11 @@ const detailOut = $<HTMLOutputElement>('detail-out');
 const centerLineInput = $<HTMLInputElement>('center-line');
 const printBtn = $<HTMLButtonElement>('print-btn');
 const saveBtn = $<HTMLButtonElement>('save-btn');
+const svgBtn = $<HTMLButtonElement>('svg-btn');
+/** SVG 保存用の線の形（なぞり直したときだけ） */
+let lastVector: LineVector | null = null;
+/** 線のタッチ */
+let lineTouch: LineTouch = 'clean';
 const cropBtn = $<HTMLButtonElement>('crop-btn');
 const resetBtn = $<HTMLButtonElement>('reset-btn');
 const cropCanvas = $<HTMLCanvasElement>('crop-canvas');
@@ -66,6 +73,7 @@ function currentParams(): LineArtParams {
     thickness: Number(thicknessInput.value),
     detail: Number(detailInput.value),
     centerLine: centerLineInput.checked,
+    touch: lineTouch,
   };
 }
 
@@ -110,6 +118,7 @@ worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
   } else if (msg.type === 'rendered') {
     renderInFlight = false;
     if (msg.id === loadedId) {
+      lastVector = msg.vector ?? null;
       drawResult(msg.width, msg.height, msg.pixels, msg.detailPixels);
     }
     if (renderPending || pendingLoadId >= 0) {
@@ -619,6 +628,17 @@ function updateOutputs() {
 
 centerLineInput.addEventListener('change', requestRender);
 
+document.querySelectorAll<HTMLButtonElement>('[data-touch]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    lineTouch = btn.dataset.touch as LineTouch;
+    document.querySelectorAll<HTMLButtonElement>('[data-touch]').forEach((b) => {
+      b.classList.toggle('active', b === btn);
+      b.setAttribute('aria-pressed', String(b === btn));
+    });
+    requestRender();
+  });
+});
+
 for (const input of [thicknessInput, detailInput]) {
   input.addEventListener('input', () => {
     updateOutputs();
@@ -686,6 +706,25 @@ function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   );
 }
 
+svgBtn.addEventListener('click', () => {
+  if (!lastResult) return;
+  const { w, h, pixels } = lastResult;
+  const svg = buildSvg(w, h, { vector: lastVector, pixels, editMask, detail: detailResult, lineColor });
+  const blob = new Blob([svg], { type: 'image/svg+xml' });
+  downloadBlob(blob, `nurie-${new Date().toISOString().slice(0, 10)}.svg`);
+});
+
+function downloadBlob(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
 saveBtn.addEventListener('click', async () => {
   const blob = await canvasToBlob(resultCanvas);
   const name = `nurie-${new Date().toISOString().slice(0, 10)}.png`;
@@ -700,14 +739,7 @@ saveBtn.addEventListener('click', async () => {
       if ((err as DOMException).name === 'AbortError') return;
     }
   }
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  downloadBlob(blob, name);
 });
 
 // ---------------------------------------------------------------------------
