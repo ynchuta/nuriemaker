@@ -113,7 +113,7 @@ export function mergeSmall(seg: Seg, col: Float32Array, w: number, h: number, mi
   return compact(parent, size, sum, n, find);
 }
 
-const toLab = (r: number, g: number, b: number): [number, number, number] => {
+export const toLab = (r: number, g: number, b: number): [number, number, number] => {
   const px = new Uint8ClampedArray([r, g, b, 255]);
   const l = rgbToLab(px, 1);
   return [l[0], l[1], l[2]];
