@@ -202,6 +202,45 @@ describe('lineart', () => {
     expect(blob).toBe(0);
   });
 
+  it('明るさではあまり暗くない色の細い線（肌の上の茶色い線）も拾う（色ごとのブラックトップハット）', () => {
+    const w = 400, h = 300;
+    const img = makeImage(w, h, (x, y) => (y >= 149 && y < 152 && x >= 100 && x < 300 ? [225, 150, 90] : [250, 220, 200]));
+    const out = renderLineArt(computeEdgeMaps(img, w, h), { thickness: 3, detail: 5, centerLine: true });
+    let hit = 0;
+    for (let x = 120; x < 280; x += 10) {
+      let col = false;
+      for (let y = 144; y <= 157; y++) if (isBlack(out, w, x, y)) col = true;
+      if (col) hit++;
+    }
+    expect(hit).toBeGreaterThanOrEqual(14);
+  });
+
+  it('黒い服のグラデーション（茶色→黒）は 1 つの面にし、黒い服と濃い色の髪の境目は残す', () => {
+    const w = 600, h = 600;
+    // 左: 上が茶色、下が黒へなめらかに変わる黒い服。右: 黒い服と、となりに濃い青緑の髪（くっきりした境目）
+    const img = makeImage(w, h, (x, y) => {
+      if (x >= 60 && x < 280 && y >= 60 && y < 540) {
+        const t = Math.min(1, Math.max(0, (y - 120) / 300));
+        return [Math.round(110 - 95 * t), Math.round(70 - 58 * t), Math.round(45 - 33 * t)];
+      }
+      if (x >= 330 && x < 540 && y >= 60 && y < 540) return y < 300 ? [20, 60, 70] : [14, 14, 16];
+      return [255, 255, 255];
+    });
+    const out = renderLineArt(computeEdgeMaps(img, w, h, 2), { thickness: 3, detail: 5, centerLine: true });
+    // 左の服の中（縁から離れたところ）には線がない
+    let inside = 0;
+    for (let y = 100; y < 500; y++) for (let x = 100; x < 240; x++) if (isBlack(out, w, x, y)) inside++;
+    expect(inside).toBe(0);
+    // 右の髪と服の境目（y = 300 あたり）には線がある
+    let hit = 0;
+    for (let x = 360; x < 510; x += 10) {
+      let col = false;
+      for (let y = 292; y <= 308; y++) if (isBlack(out, w, x, y)) col = true;
+      if (col) hit++;
+    }
+    expect(hit).toBeGreaterThanOrEqual(13);
+  });
+
   it('目の黒いところのような太い黒い面は、中心線ではなくふちをなぞる（白い光も残る）', () => {
     const w = 600, h = 600;
     // 肌色の上に、黒いだ円の目と白い光。拡大した画像を想定して sourceScale 4

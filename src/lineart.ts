@@ -13,7 +13,7 @@
 //      瞳のような丸い塊や、目・口などの小さな部品は元の形のまま塗り足す（src/strokes.ts）
 //   6. （中心線モードでないとき）見つけた線をそのまま太らせる（「線の太さ」）
 
-import { srm, mergeSmall, mergeShading, toLab, type Seg } from './segment';
+import { srm, mergeSmall, mergeShading, mergeDarkGradients, toLab, type Seg } from './segment';
 import { fitBeziers, sampleBeziers, closeGaps, drawStyledStrokes, styleStrokes, applyCrayonGrain, type LineTouch, type StyledStroke, dropShortGroups, extendFreeEnds, findCorners, removeStaircase, smoothKeepingCorners, traceSkeleton } from './strokes';
 
 export interface LineArtParams {
@@ -73,6 +73,8 @@ export const debugStages: {
 const LINE_HALF_WIDTH_SOURCE = 4;
 /** 強い線につながっていれば残す、弱い線のしきい値の割合 */
 const WEAK_RATIO = 0.45;
+/** 色ごとのブラックトップハットを、明るさのものに比べてどれだけの重みで数えるか */
+export const RGB_HAT_WEIGHT = 0.85;
 /**
  * 境目の追跡: 見つけた線から、色の境目をたどって伸ばすときの弱いしきい値（色の境目のしきい値に対する割合）。
  * 黒い前髪と肌の境目のように、両側の明るさがはっきり違う境目だけをたどる（下の TRACK_CONTRAST）
@@ -100,6 +102,10 @@ const GAP_CLOSE = 14;
 const STROKE_EXTRA_RADIUS = 1.8;
 /** なぞり直し: 縦横ともこれより小さい塊（長辺 1600px 換算）は元の形のまま塗る */
 const SMALL_PART = 40;
+/** 最後のゴミ取りで、面積が小さくても残す細長い線の長さ（長辺 1600px あたり。口・まつ毛など） */
+const SMALL_LINE_KEEP = 14;
+/** 細かさがこれ以上（0〜1。5 歳向けから）のときだけ残す。3 歳向けは小さな線を増やさない */
+const SMALL_LINE_KEEP_FROM = 0.3;
 /** なぞり直し: どこでも埋める、ごく小さなすき間の面積（長辺 1600px 換算） */
 const TINY_HOLE_AREA = 20;
 /** なぞり直し: これ以上向きが変わる点は「角」として丸めない（度） */
@@ -119,6 +125,10 @@ export const REGION = {
   darkGray: 90,
   /** となりあう黒っぽい面をまとめるのは、合わせてこの大きさ（元画像の px²）まで。瞳くらい */
   darkMergeMax: 400,
+  /** 黒ベタのまだらまとめ: この L* 以下の暗い領域どうしで、 */
+  darkMergeL: 38,
+  /** 境目をまたぐ明るさの変化（3px あたり）がこれ以下ならまとめる */
+  darkMergeStep: 16,
   /** 目の黒いところとしてまとめる面の明るさの上限（黒・濃い青・そのにじみ） */
   eyeGray: 130,
   /** 目としてまとめる面の合計の広さの上限（拡大前の画素数。黒い髪のような大きな面はまとめない） */
@@ -243,7 +253,7 @@ export function distanceTransform(target: Uint8Array, w: number, h: number): Flo
 }
 
 /** 8 近傍でつながった黒画素のかたまりのうち、面積が minArea 未満のものを消す */
-export function removeSmallComponents(mask: Uint8Array, w: number, h: number, minArea: number): void {
+export function removeSmallComponents(mask: Uint8Array, w: number, h: number, minArea: number, keepLen = Infinity): void {
   if (minArea <= 1) return;
   const visited = new Uint8Array(w * h);
   const stack = new Int32Array(w * h);
@@ -252,6 +262,7 @@ export function removeSmallComponents(mask: Uint8Array, w: number, h: number, mi
     if (!mask[start] || visited[start]) continue;
     let sp = 0;
     let count = 0;
+    let x0 = w, x1 = -1, y0 = h, y1 = -1;
     stack[sp++] = start;
     visited[start] = 1;
     while (sp > 0) {
@@ -259,6 +270,7 @@ export function removeSmallComponents(mask: Uint8Array, w: number, h: number, mi
       members[count++] = i;
       const x = i % w;
       const y = (i - x) / w;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
       for (let dy = -1; dy <= 1; dy++) {
         const yy = y + dy;
         if (yy < 0 || yy >= h) continue;
@@ -273,7 +285,10 @@ export function removeSmallComponents(mask: Uint8Array, w: number, h: number, mi
         }
       }
     }
-    if (count < minArea) {
+    // keepLen: 小さくても、細長い（長さ keepLen 以上、太さの 3 倍以上の長さ）ものは線として残す（口・まつ毛など）
+    const len = Math.hypot(x1 - x0 + 1, y1 - y0 + 1);
+    const slender = len >= keepLen && len >= 3 * (count / len);
+    if (count < minArea && !slender) {
       for (let k = 0; k < count; k++) mask[members[k]] = 0;
     }
   }
@@ -341,6 +356,19 @@ export function computeEdgeMaps(rgba: Uint8ClampedArray, w: number, h: number, s
   for (let i = 0; i < n; i++) {
     const c = closed[i];
     line[i] = Math.max(0, ((c - gray[i]) / Math.max(c, 110)) * 255);
+  }
+  // 2a'. 色ごとのブラックトップハット（RGB Black-hat）。肌の上の茶色い口の線・赤いまつ毛・色トレス線のように、
+  //      明るさではあまり暗くないが、ある色（R/G/B のどれか）でははっきり暗い細い線を拾う。
+  //      明るさの線より少し弱めに数え、白黒の線はこれまでどおり明るさの値で決まる
+  //      目の虹彩のような小さな色の面まで線にしないよう、窓は明るさのときの半分（細い線だけが反応する）
+  const hatR = Math.max(2, Math.round(lineRadius * 0.5));
+  for (const ch of [rb, gb, bb]) {
+    const cc = rankFilter(rankFilter(ch, w, h, hatR, true), w, h, hatR, false);
+    for (let i = 0; i < n; i++) {
+      const c = cc[i];
+      const v = ((c - ch[i]) / Math.max(c, 110)) * 255 * RGB_HAT_WEIGHT;
+      if (v > line[i]) line[i] = v;
+    }
   }
 
   // 2b. 色の境目: 「色み」だけの Sobel。明るさで割った色み（色相と鮮やかさ）を使うので、
@@ -1063,6 +1091,10 @@ function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
   // 塗れないほど小さい領域は、色の近い隣の領域にまとめる（ギザギザの小さな輪っかを出さない）
   seg = mergeSmall(seg, maps.rgb!, w, h, lerp(REGION.paperMinArea[0], REGION.paperMinArea[1], t) * sizeScale * sizeScale);
   debugStages.labels?.('paper', seg.label.slice(), seg.mean.slice());
+  // 黒っぽい服・黒ベタの中の、グラデーションで分かれただけの境目（まだら）は 1 つの面にまとめる。
+  // 描かれた線が通っている境目と、目くらいの小さな面どうしはそのまま
+  seg = mergeDarkGradients(seg, w, h, maps.gray!, ink, REGION.darkMergeL, REGION.darkMergeStep, REGION.eyeMergeMax * src * src);
+  debugStages.labels?.('dark', seg.label.slice(), seg.mean.slice());
   // c. 暗くて細い領域は「線」（輪郭線そのもの）。太い暗い領域（目の黒いところ）は面として扱う
   const R = seg.count;
   const gray = maps.gray;
@@ -1115,12 +1147,18 @@ function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
     }
     for (let r = 0; r < R; r++) if (demote[r]) inkRegion[r] = 0;
   }
+  const rgbS = maps.rgb!;
+  const chanDarker = (i: number, r: number) => {
+    for (let c = 0; c < 3; c++) if (rgbS[i * 3 + c] < seg.mean[r * 3 + c] - REGION.inkContrast / RGB_HAT_WEIGHT) return true;
+    return false;
+  };
   for (let i = 0; i < n; i++) {
     const r = seg.label[i];
     if (inkRegion[r]) ink[i] = 1;
     else if (dark[r]) ink[i] = 0; // 太い暗い面の中は線にしない（ふちを境目として描く）
     // 塗る面（口の中など）の中では、面の色よりはっきり暗いところだけを線とみなす
-    else if (ink[i] && gray && gray[i] > meanGray[r] - REGION.inkContrast) ink[i] = 0;
+    // （茶色い口の線のように、明るさでは差が小さくても、どれかの色ではっきり暗ければ線として残す）
+    else if (ink[i] && gray && gray[i] > meanGray[r] - REGION.inkContrast && !chanDarker(i, r)) ink[i] = 0;
   }
   // d. 線（ink）の画素を、まわりの領域から同時に広げて埋める。すると線の真ん中で領域どうしが出会い、
   //    境目が線の中心に来る（線のふちに沿った二重線が出ない）。線そのものも残すので、端が
@@ -1206,7 +1244,7 @@ function regionMask(maps: EdgeMaps, detail: number): Uint8Array {
   for (let x = 0; x < w; x++) for (const y of [0, 1, h - 2, h - 1]) mask[y * w + x] = 0;
   for (let y = 0; y < h; y++) for (const x of [0, 1, w - 2, w - 1]) mask[y * w + x] = 0;
   debugStages.sink?.('binary', mask.slice());
-  removeSmallComponents(mask, w, h, Math.max(2, Math.round(th.minArea * sizeScale ** 2 * 0.5)));
+  removeSmallComponents(mask, w, h, Math.max(2, Math.round(th.minArea * sizeScale ** 2 * 0.5)), t >= SMALL_LINE_KEEP_FROM ? SMALL_LINE_KEEP * sizeScale : Infinity);
   debugStages.sink?.('cleaned', mask.slice());
   return mask;
 }
