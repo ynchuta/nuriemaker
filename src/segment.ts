@@ -167,3 +167,88 @@ export function mergeShading(seg: Seg, w: number, h: number, hueDeg: number, max
   for (let r = 0; r < R; r++) if (find(r) === r) { const l = id[r]; sz[l] = size[r]; for (let c = 0; c < 3; c++) mean[l * 3 + c] = sum[r * 3 + c] / size[r]; }
   return { label, count, mean, size: sz };
 }
+
+/**
+ * 黒っぽい服・黒ベタの「まだら」をまとめる。
+ * 暗い領域どうし（L* が darkL 以下）の境目のうち、境目をまたぐ明るさの変化がなだらか（グラデーション）で、
+ * 描かれた線（ink）も通っていないものは、色みに関係なく 1 つの面にまとめる。
+ * 暗い色は色み（色相）がぶれやすく、影やハイライトのグラデーションで細かく分かれてしまうため。
+ * smallMax 以下の小さな領域どうし（目の瞳と虹彩など）はまとめない。
+ */
+export function mergeDarkGradients(seg: Seg, w: number, h: number, gray: Float32Array, ink: Uint8Array, darkL: number, maxStep: number, smallMax: number): Seg {
+  const n = w * h, R = seg.count;
+  const L = new Float32Array(R);
+  for (let r = 0; r < R; r++) L[r] = toLab(seg.mean[r * 3], seg.mean[r * 3 + 1], seg.mean[r * 3 + 2])[0];
+  // 組ごとに: 境目の長さ・明るさの段差の合計・線の通っている数
+  const stat = new Map<number, [number, number, number]>();
+  const add = (a: number, b: number, step: number, inked: boolean) => {
+    const key = a < b ? a * R + b : b * R + a;
+    let s = stat.get(key);
+    if (!s) stat.set(key, (s = [0, 0, 0]));
+    s[0]++; s[1] += step; if (inked) s[2]++;
+  };
+  // 領域ごとの境目の長さ（ほかの領域と接している長さ）
+  const perim = new Float64Array(R);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, a = seg.label[i];
+    if (x + 1 < w && seg.label[i + 1] !== a) { perim[a]++; perim[seg.label[i + 1]]++; }
+    if (y + 1 < h && seg.label[i + w] !== a) { perim[a]++; perim[seg.label[i + w]]++; }
+  }
+  const D = 2;
+  for (let y = D; y < h - D; y++) for (let x = D; x < w - D; x++) {
+    const i = y * w + x, a = seg.label[i];
+    if (L[a] > darkL) continue;
+    const bx = seg.label[i + 1];
+    if (bx !== a && L[bx] <= darkL) add(a, bx, Math.abs(gray[i - D + 1] - gray[i + D]) , !!(ink[i] || ink[i + 1]));
+    const by = seg.label[i + w];
+    if (by !== a && L[by] <= darkL) add(a, by, Math.abs(gray[i - (D - 1) * w] - gray[i + D * w]), !!(ink[i] || ink[i + w]));
+  }
+  const parent = new Int32Array(R); for (let r = 0; r < R; r++) parent[r] = r;
+  const find = (r: number) => { while (parent[r] !== r) { parent[r] = parent[parent[r]]; r = parent[r]; } return r; };
+  const size = Float64Array.from(seg.size);
+  const sum = new Float64Array(R * 3);
+  for (let r = 0; r < R; r++) for (let c = 0; c < 3; c++) sum[r * 3 + c] = seg.mean[r * 3 + c] * seg.size[r];
+  // グラデーションらしい組（明るさの段差がなだらかで、描かれた線が通っていない）
+  const cand: [number, number][] = [];
+  const compat = new Float64Array(R);
+  for (const [key, [len, steps, inked]] of stat) {
+    const a0 = Math.floor(key / R), b0 = key % R;
+    if (Math.max(seg.size[a0], seg.size[b0]) <= smallMax) continue;
+    if (len < 4 || steps / len > maxStep || inked > len * 0.45) continue;
+    // グラデーションなら、境目での段差は 2 つの面の明るさの差よりずっと小さい（だんだん変わっている）。
+    // 段差が面どうしの差と同じくらいなら、似た暗い色どうしの本当の境目（黒い服と濃い色の髪など）なのでまとめない
+    const ga = 0.299 * seg.mean[a0 * 3] + 0.587 * seg.mean[a0 * 3 + 1] + 0.114 * seg.mean[a0 * 3 + 2];
+    const gb = 0.299 * seg.mean[b0 * 3] + 0.587 * seg.mean[b0 * 3 + 1] + 0.114 * seg.mean[b0 * 3 + 2];
+    if (steps / len > 0.5 * Math.abs(ga - gb)) continue;
+    cand.push([a0, b0]);
+    compat[a0] += len; compat[b0] += len;
+  }
+  // 境目の半分以上がこうしたなだらかな境目である面（同じ服の中のグラデーションの帯や明るい部分）だけをまとめる。
+  // 境目のごく一部でなだらかに接しているだけなら、別の物（髪と服など）の境目なので残す
+  //  ただし、色み（色相）がそろっている組（茶色→こげ茶→黒っぽい茶のような、同じ色の明るさ違い）は、まわりの様子によらずまとめる
+  const labs = Array.from({ length: R }, (_, r) => toLab(seg.mean[r * 3], seg.mean[r * 3 + 1], seg.mean[r * 3 + 2]));
+  const sameHue = (a: number, b: number) => {
+    const A = labs[a], B = labs[b];
+    const ca = Math.hypot(A[1], A[2]), cb = Math.hypot(B[1], B[2]);
+    if (Math.min(ca, cb) < 4) return Math.max(ca, cb) < 10;
+    let dh = Math.abs(Math.atan2(A[2], A[1]) - Math.atan2(B[2], B[1])) * 180 / Math.PI;
+    if (dh > 180) dh = 360 - dh;
+    return dh <= 40;
+  };
+  for (const [a0, b0] of cand) {
+    const s0 = perim[a0] <= perim[b0] ? a0 : b0;
+    if (compat[s0] < 0.5 * perim[s0] && !sameHue(a0, b0)) continue;
+    const a = find(a0), b = find(b0);
+    if (a === b) continue;
+    parent[b] = a; size[a] += size[b]; for (let c = 0; c < 3; c++) sum[a * 3 + c] += sum[b * 3 + c];
+  }
+  const id = new Int32Array(R).fill(-1);
+  let count = 0;
+  for (let r = 0; r < R; r++) { const q = find(r); if (id[q] < 0) id[q] = count++; }
+  const label = new Int32Array(n);
+  for (let i = 0; i < n; i++) label[i] = id[find(seg.label[i])];
+  const mean = new Float32Array(count * 3), sz = new Int32Array(count);
+  for (let r = 0; r < R; r++) if (find(r) === r) { const l = id[r]; sz[l] = size[r]; for (let c = 0; c < 3; c++) mean[l * 3 + c] = sum[r * 3 + c] / size[r]; }
+  return { label, count, mean, size: sz };
+}
+
